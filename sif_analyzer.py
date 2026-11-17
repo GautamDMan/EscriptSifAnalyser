@@ -6,9 +6,10 @@ Open a Siebel Archive (.sif) file, browse its object skeleton, and get
 static-analysis findings + optimization suggestions for the eScript inside.
 
 Run:        python sif_analyzer.py [file.sif]
-Headless:   python sif_analyzer.py file.sif --cli
+Headless:   python sif_analyzer.py file.sif --cli   (add --raw to skip code formatting)
 Build exe:  pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
 """
+import bisect
 import csv
 import html
 import os
@@ -18,6 +19,8 @@ import sys
 import threading
 import xml.etree.ElementTree as ET
 from collections import Counter
+from ctypes import windll
+
 
 try:
     import tkinter as tk
@@ -25,9 +28,17 @@ try:
 except ImportError:  # headless environment (--cli still works)
     tk = None
 
+# Enable DPI awareness before creating the root window
+try:
+    windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    pass
+
 SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 SEV_BG = {"HIGH": "#fde2e2", "MEDIUM": "#ffedd5", "LOW": "#e0f2fe"}
 SEV_FG = {"HIGH": "#b91c1c", "MEDIUM": "#c2410c", "LOW": "#0369a1"}
+SEV_BG2 = {"HIGH": "#fecaca", "MEDIUM": "#fed7aa", "LOW": "#bae6fd"}   # code-view line highlight
+SEV_SOLID = {"HIGH": "#dc2626", "MEDIUM": "#ea580c", "LOW": "#0284c7"}  # gutter markers
 
 
 # --------------------------------------------------------------------------
@@ -225,6 +236,225 @@ def analyze_script(code, browser=False):
 
 
 # --------------------------------------------------------------------------
+# eScript formatter (dependency-free, token based)
+# --------------------------------------------------------------------------
+JS_KEYWORDS = {"var", "function", "if", "else", "for", "while", "do", "return", "try", "catch", "finally",
+               "throw", "switch", "case", "default", "break", "continue", "new", "delete", "typeof", "in",
+               "null", "true", "false", "this", "with", "void"}
+SIEBEL_WORDS = {"TheApplication", "ContinueOperation", "CancelOperation", "ForwardOnly", "ForwardBackward",
+                "Clib", "SiebelApp"}
+_KW_PAREN = {"if", "for", "while", "switch", "catch", "with", "return", "typeof", "in", "case", "do",
+             "else", "throw", "new", "delete", "void"}
+_UNARY_AFTER = {"return", "typeof", "case", "in", "delete", "void", "throw"}
+
+_TOKEN_RE = re.compile(r"""
+    (?P<ws>\s+)
+  | (?P<lc>//[^\n]*)
+  | (?P<bc>/\*.*?\*/)
+  | (?P<str>"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?)
+  | (?P<num>\d[\w.]*)
+  | (?P<word>[A-Za-z_$][\w$]*)
+  | (?P<op>>>>=|===|!==|<<=|>>=|>>>|\+\+|--|&&|\|\||==|!=|<=|>=|\+=|-=|\*=|/=|%=|<<|>>|&=|\|=|\^=|[{}()\[\];,.:?+\-*/%<>=!&|^~])
+  | (?P<other>.)
+""", re.X | re.S)
+_REGEX_RE = re.compile(r"/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*")
+
+
+def tokenize(code):
+    """Return [(kind, text, newlines_before, offset)]. Whitespace is dropped."""
+    toks, pos, nl = [], 0, 0
+    while pos < len(code):
+        m = _TOKEN_RE.match(code, pos)
+        kind, text = m.lastgroup, m.group()
+        if kind == "ws":
+            nl += text.count("\n"); pos = m.end(); continue
+        if kind == "op" and text in ("/", "/="):
+            p = toks[-1] if toks else None
+            if p is None or (p[0] == "op" and p[1] not in (")", "]", "}")) or (p[0] == "word" and p[1] in _UNARY_AFTER):
+                rm = _REGEX_RE.match(code, pos)
+                if rm:
+                    kind, text = "str", rm.group()
+        toks.append((kind, text, nl, pos)); nl = 0; pos += len(text)
+    return toks
+
+
+class _Fmt:
+    def __init__(self, indent):
+        self.ind = indent
+        self.out, self.cur, self.stack = [], [], []
+        self.depth = self.line_ind = self.paren = self.tern = 0
+        self.cont = self.pending = self.no_space = self.in_case = self.last_comment = self.last_closed_do = False
+        self.prev = None
+
+    def flush(self):
+        if self.cur:
+            self.out.append(self.ind * (self.line_ind + (1 if self.cont else 0)) + "".join(self.cur))
+        self.cur, self.cont, self.pending = [], False, False
+
+    def add(self, text, space=True):
+        if not self.cur:
+            self.line_ind = self.depth
+            self.cur.append(text)
+        else:
+            self.cur.append((" " if space else "") + text)
+
+    def postfix(self):
+        p = self.prev
+        return bool(self.cur and p and ((p[0] in ("word", "num") and p[1] not in _UNARY_AFTER) or p[1] in (")", "]")))
+
+    def space_before(self, text, ns):
+        p = self.prev
+        if p is None:
+            return False
+        pk, pt = p
+        if ns:
+            return text[0] == pt[0] and text[0] in "+-"
+        if pk == "op" and pt in ("(", "[", ".", "!", "~"):
+            return False
+        if text in (")", "]", ",", ";", "."):
+            return False
+        if text == ":":
+            return self.tern > 0
+        if text in ("++", "--") and self.postfix():
+            return False
+        if text == "(":
+            return pt in _KW_PAREN if pk == "word" else pt not in (")", "]")
+        if text == "[":
+            return pk == "op" and pt not in (")", "]")
+        return True
+
+    def feed(self, kind, text, nl):
+        ns, self.no_space = self.no_space, False
+        p = self.prev
+        is_c = kind in ("lc", "bc")
+        attached = False
+        if self.pending:
+            if is_c and nl == 0:
+                pass
+            elif (not self.last_comment and p and p[0] == "op" and p[1] == "}" and
+                  ((kind == "word" and (text in ("else", "catch", "finally") or (text == "while" and self.last_closed_do)))
+                   or (kind == "op" and text in (")", ";", ",", ".")))):
+                self.pending, attached = False, True
+            else:
+                self.flush()
+
+        if is_c:
+            if kind == "bc" and "\n" in text:
+                base = self.ind * self.depth
+                parts = text.split("\n")
+                text = parts[0] + "".join("\n" + base + (" " if s.strip().startswith("*") else "") + s.strip() for s in parts[1:])
+            if self.cur and self.pending and nl == 0:           # trailing comment after ; { }
+                self.cur.append("  " + text); self.flush()
+            elif self.cur and nl == 0 and not self.pending:     # inline comment mid-statement
+                self.add(text)
+                if kind == "lc":
+                    self.flush(); self.cont = True
+            else:                                               # comment on its own line
+                self.flush()
+                if nl >= 2 and self.out and self.out[-1] != "":
+                    self.out.append("")
+                self.add(text); self.pending = True
+            self.last_comment = True
+            return
+
+        if not self.cur and nl >= 2 and self.out and self.out[-1] != "" and not (p and p[1] == "{") and text != "}":
+            self.out.append("")
+
+        if kind == "word" and text in ("case", "default") and not self.cur and self.stack and self.stack[-1]["t"] == "blk":
+            top = self.stack[-1]
+            if top["case"]:
+                self.depth -= 1; top["case"] = False
+            self.in_case = True
+
+        if self.cur and nl > 0 and not attached and text not in ("{", ")", "]", ",", ";", ".", "}"):
+            self.flush(); self.cont = True                      # keep source line breaks inside statements
+
+        sp = bool(self.cur) and self.space_before(text, ns) if kind != "op" or text not in ("{", "}") else True
+        if kind == "op":
+            self.op(text, sp, p)
+        else:
+            self.add(text, sp)
+        self.prev, self.last_comment = (kind, text), False
+
+    def op(self, text, sp, p):
+        if text == "{":
+            blk = (p is None or (p[0] == "op" and p[1] in (")", ";", "{", "}")) or
+                   (p[0] == "word" and p[1] in ("else", "do", "try", "finally")))
+            self.add("{", sp)
+            if blk:
+                self.stack.append({"t": "blk", "case": False, "paren": self.paren, "do": bool(p and p[1] == "do")})
+                self.paren, self.tern = 0, 0
+                self.depth += 1; self.pending = True
+            else:
+                self.stack.append({"t": "obj"})
+        elif text == "}":
+            top = self.stack[-1] if self.stack else {"t": "blk", "case": False, "paren": 0}
+            if top["t"] == "obj":
+                self.stack.pop(); self.add("}", True)
+                return
+            self.flush()
+            if top["case"]:
+                self.depth -= 1
+            self.depth = max(0, self.depth - 1)
+            if self.stack:
+                self.stack.pop()
+            self.paren, self.last_closed_do = top["paren"], top.get("do", False)
+            self.add("}", False); self.pending = True
+        elif text == ";":
+            self.add(";", False)
+            if self.paren == 0 and not (self.stack and self.stack[-1]["t"] == "obj"):
+                self.pending, self.tern, self.in_case = True, 0, False
+        elif text == ":":
+            if self.tern > 0:
+                self.add(":", True); self.tern -= 1
+            elif self.in_case and self.paren == 0:
+                self.add(":", False); self.flush(); self.in_case = False
+                if self.stack and self.stack[-1]["t"] == "blk":
+                    self.stack[-1]["case"] = True; self.depth += 1
+            else:
+                self.add(":", False)
+        else:
+            self.add(text, sp)
+            if text == "(":
+                self.paren += 1
+            elif text == ")":
+                self.paren = max(0, self.paren - 1)
+            elif text == "?":
+                self.tern += 1
+            elif text in ("+", "-"):
+                if p is None or (p[0] == "op" and p[1] not in (")", "]", "++", "--")) or (p[0] == "word" and p[1] in _UNARY_AFTER):
+                    self.no_space = True
+            elif text in ("++", "--"):
+                if not (p and ((p[0] in ("word", "num") and p[1] not in _UNARY_AFTER) or p[1] in (")", "]"))):
+                    self.no_space = True
+
+
+def format_escript(code, indent="    "):
+    f = _Fmt(indent)
+    for kind, text, nl, _pos in tokenize(code):
+        f.feed(kind, text, nl)
+    f.flush()
+    while f.out and f.out[-1] == "":
+        f.out.pop()
+    return "\n".join(f.out)
+
+
+def _sig(code):
+    return [re.sub(r"\s+", "", t[1]) for t in tokenize(code)]
+
+
+def try_format(code):
+    """Return (code, formatted_ok). Falls back to the original if the token stream would change."""
+    try:
+        out = format_escript(code)
+        if out and _sig(out) == _sig(code):
+            return out, True
+    except Exception:  # noqa
+        pass
+    return code, False
+
+
+# --------------------------------------------------------------------------
 # SIF model
 # --------------------------------------------------------------------------
 def load_xml(path):
@@ -253,8 +483,8 @@ def script_of(el):
 
 
 class Model:
-    def __init__(self, root):
-        self.root = root
+    def __init__(self, root, fmt=True):
+        self.root, self.fmt = root, fmt
         self.scripts, self.findings, self._objf = [], [], []
         self.tag_counts = Counter(e.tag for e in root.iter())
         self.tree = self._node(root, None, "")
@@ -269,12 +499,14 @@ class Model:
                 "el": el, "kids": [], "script": None, "objf": []}
         code = script_of(el)
         if code is not None:
+            raw = code.replace("\r\n", "\n").replace("\r", "\n")
+            text, ok = try_format(raw) if self.fmt else (raw, False)
             self.scripts.append(dict(
                 id=len(self.scripts), tag=el.tag, name=name or pretty(el.tag),
                 browser="BROWSER" in el.tag.upper(),
                 owner_type=pretty(owner.tag) if owner is not None else "",
                 owner=owner.get("NAME", "") if owner is not None else "",
-                project=project, code=code.replace("\r\n", "\n").replace("\r", "\n"), findings=[]))
+                project=project, code=text, raw=raw, formatted=ok, findings=[]))
             node["script"] = len(self.scripts) - 1
         groups = {}
         for ch in el:
@@ -377,6 +609,8 @@ class App:
     def __init__(self, root):
         self.root, self.model, self.path = root, None, ""
         self.node_of, self.cur_lines, self.cur_script = {}, {}, None
+        self.xml_root, self.cur_findings = None, []
+        self.fmt_var = tk.BooleanVar(value=True)
         root.title("Siebel SIF Analyzer")
         root.geometry("1300x780"); root.minsize(950, 520)
 
@@ -400,6 +634,7 @@ class App:
         ttk.Button(bar, text="Export report...", command=self.export).pack(side="left", padx=6)
         self.file_lbl = ttk.Label(bar, text="No file loaded", foreground="#555")
         self.file_lbl.pack(side="left", padx=10)
+        ttk.Checkbutton(bar, text="Format code", variable=self.fmt_var, command=self.reanalyze).pack(side="left", padx=8)
         self.sev_var, self.q_var = tk.StringVar(value="All"), tk.StringVar()
         cb = ttk.Combobox(bar, textvariable=self.sev_var, values=["All", "HIGH", "MEDIUM", "LOW"], width=9, state="readonly")
         cb.pack(side="right"); ttk.Label(bar, text="Severity:").pack(side="right", padx=4)
@@ -446,20 +681,34 @@ class App:
         # script viewer
         self.script_hdr = ttk.Label(self.tab_script, text="Select a script in the skeleton or double-click a finding.", padding=4)
         self.script_hdr.pack(fill="x")
-        self.line_info = ttk.Label(self.tab_script, text="", wraplength=900, padding=4, foreground="#7c2d12")
+        self.line_info = ttk.Label(self.tab_script, text="", wraplength=1000, padding=4, foreground="#7c2d12")
         self.line_info.pack(side="bottom", fill="x")
+        iss = ttk.Frame(self.tab_script); iss.pack(side="bottom", fill="x")
+        self.sissues = ttk.Treeview(iss, columns=("sev", "line", "msg"), show="headings", height=5, selectmode="browse")
+        for c, w, an, t in (("sev", 80, "w", "Severity"), ("line", 55, "e", "Line"), ("msg", 900, "w", "Issue and suggestion")):
+            self.sissues.heading(c, text=t); self.sissues.column(c, width=w, anchor=an, stretch=(c == "msg"))
+        isb = ttk.Scrollbar(iss, command=self.sissues.yview); self.sissues.configure(yscrollcommand=isb.set)
+        isb.pack(side="right", fill="y"); self.sissues.pack(fill="x")
+        for sv, col in SEV_BG.items():
+            self.sissues.tag_configure(sv, background=col)
+        self.sissues.bind("<<TreeviewSelect>>", self.on_issue)
         box = ttk.Frame(self.tab_script); box.pack(fill="both", expand=True)
-        self.gutter = tk.Text(box, width=5, font=("Consolas", 10), bg="#f3f4f6", fg="#888", bd=0, state="disabled", takefocus=0, cursor="arrow")
-        self.stext = tk.Text(box, font=("Consolas", 10), wrap="none", undo=False, state="disabled")
+        mono = ("Consolas", 10)
+        self.gutter = tk.Text(box, width=6, font=mono, bg="#f3f4f6", fg="#6b7280", bd=0, state="disabled", takefocus=0, cursor="arrow")
+        self.stext = tk.Text(box, font=mono, wrap="none", undo=False, state="disabled", tabs="32")
         sb = ttk.Scrollbar(box, command=lambda *a: (self.gutter.yview(*a), self.stext.yview(*a)))
         sbx = ttk.Scrollbar(box, orient="horizontal", command=self.stext.xview)
         self.stext.configure(yscrollcommand=lambda a, b: (sb.set(a, b), self.gutter.yview_moveto(a)), xscrollcommand=sbx.set)
         sb.pack(side="right", fill="y"); sbx.pack(side="bottom", fill="x")
         self.gutter.pack(side="left", fill="y"); self.stext.pack(side="left", fill="both", expand=True)
-        for s, col in SEV_BG.items():
-            self.stext.tag_configure(s, background=col)
-        self.stext.tag_configure("focus", background="#fde68a")
+        for sv in ("LOW", "MEDIUM", "HIGH"):
+            self.stext.tag_configure(sv, background=SEV_BG2[sv])
+            self.gutter.tag_configure("g" + sv, background=SEV_SOLID[sv], foreground="#ffffff")
+        for tag, col in (("com", "#6b7280"), ("str", "#047857"), ("kw", "#1d4ed8"), ("sb", "#7c3aed"), ("num", "#b45309")):
+            self.stext.tag_configure(tag, foreground=col)
+        self.stext.tag_configure("focus", background="#fde047")
         self.stext.bind("<ButtonRelease-1>", self.on_script_click)
+        self.gutter.bind("<MouseWheel>", lambda e: (self.stext.yview_scroll(-1 * (e.delta // 120), "units"), "break")[1])
 
     def _text(self, parent, side="top", expand=True, **kw):
         kw.setdefault("wrap", "none")
@@ -486,36 +735,61 @@ class App:
         path = path or filedialog.askopenfilename(title="Open SIF file", filetypes=[("Siebel SIF", "*.sif *.xml"), ("All files", "*.*")])
         if not path:
             return
-        self.status.set("Parsing and analysing %s ..." % os.path.basename(path)); self.progress.start(12)
+        fmt = self.fmt_var.get()
+
+        def task():
+            r = load_xml(path)
+            return r, Model(r, fmt)
+        self._start(task, path, "Parsing and analysing %s ..." % os.path.basename(path))
+
+    def reanalyze(self):
+        """Re-run analysis after toggling 'Format code' (line numbers change with formatting)."""
+        if not self.xml_root:
+            return
+        fmt, r = self.fmt_var.get(), self.xml_root
+        self._start(lambda: (r, Model(r, fmt)), self.path, "Re-analysing ...", keep_view=True)
+
+    def _start(self, task, path, msg, keep_view=False):
+        self.status.set(msg); self.progress.start(12)
         q = queue.Queue()
 
         def work():
             try:
-                q.put(("ok", Model(load_xml(path))))
+                q.put(("ok", task()))
             except Exception as ex:  # noqa
                 q.put(("err", ex))
         threading.Thread(target=work, daemon=True).start()
-        self.root.after(100, lambda: self._poll(q, path))
+        self.root.after(100, lambda: self._poll(q, path, keep_view))
 
-    def _poll(self, q, path):
+    def _poll(self, q, path, keep_view):
         try:
             kind, val = q.get_nowait()
         except queue.Empty:
-            self.root.after(100, lambda: self._poll(q, path)); return
+            self.root.after(100, lambda: self._poll(q, path, keep_view)); return
         self.progress.stop()
         if kind == "err":
             self.status.set("Failed to load file.")
             messagebox.showerror("Could not read SIF", "%s: %s" % (type(val).__name__, val)); return
-        self.model, self.path = val, path
+        tab = self.nb.select()
+        self.xml_root, self.model = val
+        self.path = path
         self.file_lbl.config(text=os.path.basename(path))
         self.tree.delete(*self.tree.get_children()); self.node_of.clear()
         self._insert("", self.model.tree)
         self._set(self.sum_text, summary_text(self.model, path))
         self.refresh_findings()
-        self.nb.select(self.tab_sum)
+        if keep_view and self.cur_script is not None and self.cur_script < len(self.model.scripts):
+            if tab == str(self.tab_script):
+                self.show_script(self.cur_script)
+            else:
+                self.nb.select(tab)
+        else:
+            self.cur_script = None
+            self.nb.select(self.tab_sum)
         c = Counter(f["sev"] for f in self.model.findings)
-        self.status.set("%d scripts | %d findings (High %d, Medium %d, Low %d)" % (
-            len(self.model.scripts), len(self.model.findings), c["HIGH"], c["MEDIUM"], c["LOW"]))
+        self.status.set("%d scripts | %d findings (High %d, Medium %d, Low %d) | %s" % (
+            len(self.model.scripts), len(self.model.findings), c["HIGH"], c["MEDIUM"], c["LOW"],
+            "code formatted" if self.model.fmt else "original code"))
 
     def _insert(self, parent, node, depth=0):
         n = sum(node["c"].values())
@@ -589,35 +863,74 @@ class App:
             self.nb.select(self.tab_det)
 
     # ---- script view ----
+    @staticmethod
+    def _idx(starts, off):
+        ln = bisect.bisect_right(starts, off)
+        return "%d.%d" % (ln, off - starts[ln - 1])
+
     def show_script(self, sid, line=None):
         s = self.model.scripts[sid]
         self.cur_script = sid
-        self.script_hdr.config(text="%s  >  %s  >  %s    [%s script, %d lines, %d findings]" % (
+        state = "formatted" if s["formatted"] else ("original (could not format)" if self.model.fmt else "original")
+        self.script_hdr.config(text="%s  >  %s  >  %s    [%s script | %d lines | %s | %d findings]" % (
             s["project"], s["owner"], s["name"], "browser" if s["browser"] else "server",
-            s["code"].count("\n") + 1, len(s["findings"])))
-        self._set(self.stext, s["code"])
-        n = s["code"].count("\n") + 1
-        self._set(self.gutter, "\n".join(str(i) for i in range(1, n + 1)))
-        self.stext.configure(state="normal")
+            s["code"].count("\n") + 1, state, len(s["findings"])))
+        code, t = s["code"], self.stext
+        t.configure(state="normal"); t.delete("1.0", "end"); t.insert("1.0", code)
+        for tag in ("HIGH", "MEDIUM", "LOW", "focus", "com", "str", "kw", "sb", "num"):
+            t.tag_remove(tag, "1.0", "end")
+        starts = [0] + [m.end() for m in re.finditer("\n", code)]
+        for kind, text, _nl, pos in tokenize(code):
+            tag = {"lc": "com", "bc": "com", "str": "str", "num": "num"}.get(kind)
+            if kind == "word":
+                tag = "kw" if text in JS_KEYWORDS else ("sb" if text in SIEBEL_WORDS else None)
+            if tag:
+                t.tag_add(tag, self._idx(starts, pos), self._idx(starts, pos + len(text)))
         self.cur_lines = {}
         for f in s["findings"]:
             if f["line"] > 0:
                 self.cur_lines.setdefault(f["line"], []).append(f)
-                self.stext.tag_add(f["sev"], "%d.0" % f["line"], "%d.0 lineend+1c" % f["line"])
-        if line:
-            self.stext.tag_add("focus", "%d.0" % line, "%d.0 lineend+1c" % line)
-            self.stext.tag_raise("focus"); self.stext.see("%d.0" % line)
-            self.gutter.yview_moveto(self.stext.yview()[0])
-            self.line_info.config(text="\n".join("[%s] %s: %s" % (f["sev"], f["rule"], f["tip"]) for f in self.cur_lines.get(line, [])))
-        else:
-            self.line_info.config(text="Highlighted lines have findings. Click a line to see the suggestion.")
-        self.stext.configure(state="disabled")
+        worst = {ln: min((f["sev"] for f in fl), key=SEV_ORDER.get) for ln, fl in self.cur_lines.items()}
+        for ln, sv in worst.items():
+            t.tag_add(sv, "%d.0" % ln, "%d.0 lineend+1c" % ln)
+        t.configure(state="disabled")
+
+        g = self.gutter
+        g.configure(state="normal"); g.delete("1.0", "end")
+        g.insert("1.0", "\n".join("%4d " % i for i in range(1, len(starts) + 1)))
+        for g_tag in ("gHIGH", "gMEDIUM", "gLOW"):
+            g.tag_remove(g_tag, "1.0", "end")
+        for ln, sv in worst.items():
+            g.tag_add("g" + sv, "%d.0" % ln, "%d.0 lineend" % ln)
+        g.configure(state="disabled")
+
+        self.cur_findings = sorted(s["findings"], key=lambda f: (f["line"], SEV_ORDER[f["sev"]]))
+        self.sissues.delete(*self.sissues.get_children())
+        for i, f in enumerate(self.cur_findings):
+            self.sissues.insert("", "end", iid=str(i), tags=(f["sev"],),
+                                values=(f["sev"], f["line"], "%s - %s" % (f["rule"], f["tip"])))
         self.nb.select(self.tab_script)
+        self.focus_line(line)
+
+    def focus_line(self, line):
+        t = self.stext
+        t.tag_remove("focus", "1.0", "end")
+        fl = []
+        if line and line > 0:
+            t.tag_add("focus", "%d.0" % line, "%d.0 lineend+1c" % line)
+            t.tag_raise("focus"); t.see("%d.0" % line)
+            fl = self.cur_lines.get(line, [])
+        self.line_info.config(text="\n".join("[%s] %s: %s" % (f["sev"], f["rule"], f["tip"]) for f in fl)
+                              or ("No findings on line %d." % line if line else
+                                  "Coloured lines have findings. Click a line or pick an issue below."))
+
+    def on_issue(self, _e=None):
+        sel = self.sissues.selection()
+        if sel:
+            self.focus_line(self.cur_findings[int(sel[0])]["line"])
 
     def on_script_click(self, e):
-        ln = int(self.stext.index("@%d,%d" % (e.x, e.y)).split(".")[0])
-        fl = self.cur_lines.get(ln, [])
-        self.line_info.config(text="\n".join("[%s] %s: %s" % (f["sev"], f["rule"], f["tip"]) for f in fl) or "No findings on line %d." % ln)
+        self.focus_line(int(self.stext.index("@%d,%d" % (e.x, e.y)).split(".")[0]))
 
     # ---- export ----
     def export(self):
@@ -636,7 +949,7 @@ def main():
     if "--cli" in sys.argv:
         if not args:
             sys.exit("usage: sif_analyzer.py file.sif --cli")
-        m = Model(load_xml(args[0]))
+        m = Model(load_xml(args[0]), fmt="--raw" not in sys.argv)
         print(summary_text(m, args[0]), "\n")
         for f in m.findings:
             print("[%-6s] %s > %s | line %s | %s: %s" % (f["sev"], f["owner"], f["method"], f["line"], f["rule"], f["tip"]))
@@ -645,6 +958,8 @@ def main():
         sys.exit("Tkinter is not available in this Python install.")
     root = tk.Tk()
     app = App(root)
+    if "--raw" in sys.argv:
+        app.fmt_var.set(False)
     if args:
         root.after(200, lambda: app.open_file(args[0]))
     root.mainloop()
