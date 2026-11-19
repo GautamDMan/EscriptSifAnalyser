@@ -10,8 +10,11 @@ Headless:   python sif_analyzer.py file.sif --cli   (add --raw to skip code form
 Build exe:  pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
 """
 import bisect
+import copy
 import csv
+import difflib
 import html
+import math
 import os
 import queue
 import re
@@ -19,8 +22,6 @@ import sys
 import threading
 import xml.etree.ElementTree as ET
 from collections import Counter
-from ctypes import windll
-
 
 try:
     import tkinter as tk
@@ -28,17 +29,13 @@ try:
 except ImportError:  # headless environment (--cli still works)
     tk = None
 
-# Enable DPI awareness before creating the root window
-try:
-    windll.shcore.SetProcessDpiAwareness(1)
-except Exception:
-    pass
-
 SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 SEV_BG = {"HIGH": "#fde2e2", "MEDIUM": "#ffedd5", "LOW": "#e0f2fe"}
 SEV_FG = {"HIGH": "#b91c1c", "MEDIUM": "#c2410c", "LOW": "#0369a1"}
 SEV_BG2 = {"HIGH": "#fecaca", "MEDIUM": "#fed7aa", "LOW": "#bae6fd"}   # code-view line highlight
 SEV_SOLID = {"HIGH": "#dc2626", "MEDIUM": "#ea580c", "LOW": "#0284c7"}  # gutter markers
+TYPE_COLORS = {"BUSINESS_SERVICE": "#dbeafe", "BUSINESS_COMPONENT": "#dcfce7", "BUSINESS_OBJECT": "#fef9c3",
+               "APPLET": "#fae8ff", "WORKFLOW_PROCESS": "#ffe4e6", "VIEW": "#e0e7ff"}
 
 
 # --------------------------------------------------------------------------
@@ -250,7 +247,7 @@ _UNARY_AFTER = {"return", "typeof", "case", "in", "delete", "void", "throw"}
 _TOKEN_RE = re.compile(r"""
     (?P<ws>\s+)
   | (?P<lc>//[^\n]*)
-  | (?P<bc>/\*.*?\*/)
+  | (?P<bc>/\*.*?(?:\*/|\Z))
   | (?P<str>"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?)
   | (?P<num>\d[\w.]*)
   | (?P<word>[A-Za-z_$][\w$]*)
@@ -284,12 +281,14 @@ class _Fmt:
         self.out, self.cur, self.stack = [], [], []
         self.depth = self.line_ind = self.paren = self.tern = 0
         self.cont = self.pending = self.no_space = self.in_case = self.last_comment = self.last_closed_do = False
+        self.cur_bc = False      # current line holds a one-line /* */ comment
+        self.src = ""            # original source (to measure comment columns)
         self.prev = None
 
     def flush(self):
         if self.cur:
             self.out.append(self.ind * (self.line_ind + (1 if self.cont else 0)) + "".join(self.cur))
-        self.cur, self.cont, self.pending = [], False, False
+        self.cur, self.cont, self.pending, self.cur_bc = [], False, False, False
 
     def add(self, text, space=True):
         if not self.cur:
@@ -323,7 +322,27 @@ class _Fmt:
             return pk == "op" and pt not in (")", "]")
         return True
 
-    def feed(self, kind, text, nl):
+    def block_comment(self, text, pos, depth):
+        """Re-indent the continuation lines of a /* ... */ comment, keeping their relative layout."""
+        base = self.ind * depth
+        lines = [l.expandtabs(4) for l in text.split("\n")]
+        rest = lines[1:]
+        prefix = self.src[self.src.rfind("\n", 0, pos) + 1:pos].expandtabs(4)
+        body = [r for r in rest if r.strip()]
+        star = bool(body) and all(r.lstrip().startswith("*") for r in body)
+        if not prefix.strip():
+            col = len(prefix)                       # comment starts its own line: keep offsets relative to it
+        else:                                       # comment follows code: align to the least-indented line
+            col = min((len(r) - len(r.lstrip()) for r in body), default=0) - (1 if star else 0)
+        out = [lines[0].rstrip()]
+        for r in rest:
+            if not r.strip():
+                out.append("")
+            else:
+                out.append(base + " " * max(0, len(r) - len(r.lstrip()) - col) + r.strip())
+        return "\n".join(out)
+
+    def feed(self, kind, text, nl, pos=0):
         ns, self.no_space = self.no_space, False
         p = self.prev
         is_c = kind in ("lc", "bc")
@@ -331,6 +350,8 @@ class _Fmt:
         if self.pending:
             if is_c and nl == 0:
                 pass
+            elif self.last_comment and self.cur_bc and nl == 0:
+                self.pending, attached = False, True            # code after a one-line /* */ stays on its line
             elif (not self.last_comment and p and p[0] == "op" and p[1] == "}" and
                   ((kind == "word" and (text in ("else", "catch", "finally") or (text == "while" and self.last_closed_do)))
                    or (kind == "op" and text in (")", ";", ",", ".")))):
@@ -339,21 +360,21 @@ class _Fmt:
                 self.flush()
 
         if is_c:
+            trailing = bool(self.cur) and nl == 0
             if kind == "bc" and "\n" in text:
-                base = self.ind * self.depth
-                parts = text.split("\n")
-                text = parts[0] + "".join("\n" + base + (" " if s.strip().startswith("*") else "") + s.strip() for s in parts[1:])
-            if self.cur and self.pending and nl == 0:           # trailing comment after ; { }
+                text = self.block_comment(text, pos, self.line_ind if trailing else self.depth)
+            if trailing and self.pending:                       # trailing comment after ; { }
                 self.cur.append("  " + text); self.flush()
-            elif self.cur and nl == 0 and not self.pending:     # inline comment mid-statement
-                self.add(text)
+            elif trailing:                                      # comment in the middle of a statement
+                self.cur.append(("  " if kind == "lc" else " ") + text)
                 if kind == "lc":
                     self.flush(); self.cont = True
             else:                                               # comment on its own line
                 self.flush()
-                if nl >= 2 and self.out and self.out[-1] != "":
+                if nl >= 2 and self.out and self.out[-1] != "" and not (p and p[1] == "{"):
                     self.out.append("")
                 self.add(text); self.pending = True
+                self.cur_bc = kind == "bc" and "\n" not in text
             self.last_comment = True
             return
 
@@ -380,6 +401,8 @@ class _Fmt:
         if text == "{":
             blk = (p is None or (p[0] == "op" and p[1] in (")", ";", "{", "}")) or
                    (p[0] == "word" and p[1] in ("else", "do", "try", "finally")))
+            if not self.cur:
+                self.cont = False
             self.add("{", sp)
             if blk:
                 self.stack.append({"t": "blk", "case": False, "paren": self.paren, "do": bool(p and p[1] == "do")})
@@ -408,7 +431,7 @@ class _Fmt:
             if self.tern > 0:
                 self.add(":", True); self.tern -= 1
             elif self.in_case and self.paren == 0:
-                self.add(":", False); self.flush(); self.in_case = False
+                self.add(":", False); self.in_case = False; self.pending = True
                 if self.stack and self.stack[-1]["t"] == "blk":
                     self.stack[-1]["case"] = True; self.depth += 1
             else:
@@ -431,8 +454,9 @@ class _Fmt:
 
 def format_escript(code, indent="    "):
     f = _Fmt(indent)
-    for kind, text, nl, _pos in tokenize(code):
-        f.feed(kind, text, nl)
+    f.src = code
+    for kind, text, nl, pos in tokenize(code):
+        f.feed(kind, text, nl, pos)
     f.flush()
     while f.out and f.out[-1] == "":
         f.out.pop()
@@ -455,11 +479,464 @@ def try_format(code):
 
 
 # --------------------------------------------------------------------------
+# Complexity / maintainability metrics
+# --------------------------------------------------------------------------
+def compute_metrics(code):
+    """Per-function metrics: LOC, cyclomatic complexity, nesting, parameters, Halstead volume,
+    maintainability index (0-100). Grade = worst of: MI (<10 Poor, <20 Moderate), CC (>25 Poor, >15 Moderate),
+    nesting (>4 Moderate)."""
+    nc, mk = scan(code)
+    real = find_functions(mk)
+    funcs = real or [("(script)", 0, 0, len(mk) - 1)]
+    out = []
+    for fname, s, b, e in funcs:
+        sn, sm, orig = nc[s:e + 1], mk[s:e + 1], code[s:e + 1]
+        loc = sum(1 for l in sn.splitlines() if l.strip())
+        com = sum(1 for lo, ln in zip(orig.splitlines(), sn.splitlines()) if lo.strip() and not ln.strip())
+        cc = 1 + len(re.findall(r"\b(?:if|for|while|case|catch)\b", sm)) + sm.count("&&") + sm.count("||") + sm.count("?")
+        depth = mx = 0
+        for ch in sm[b - s:]:
+            if ch == "{":
+                depth += 1; mx = max(mx, depth)
+            elif ch == "}":
+                depth -= 1
+        nest = max(0, mx - (1 if real else 0))
+        pm = re.match(r"function\s+\w+\s*\(([^)]*)\)", sm)
+        params = len([p for p in pm.group(1).split(",") if p.strip()]) if pm else 0
+        ops, opd = Counter(), Counter()
+        for kind, text, _n, _p in tokenize(sn):
+            if kind == "op" or (kind == "word" and text in JS_KEYWORDS):
+                ops[text] += 1
+            else:
+                opd[text] += 1
+        vocab = len(ops) + len(opd)
+        vol = (sum(ops.values()) + sum(opd.values())) * math.log2(vocab) if vocab > 1 else 0.0
+        mi = max(0.0, (171 - 5.2 * math.log(max(vol, 1)) - 0.23 * cc - 16.2 * math.log(max(loc, 1))) * 100 / 171)
+        out.append(dict(name=fname, line=nc.count("\n", 0, s) + 1, loc=loc, comments=com, cc=cc, nest=nest,
+                        params=params, volume=round(vol), mi=round(mi, 1),
+                        grade="Poor" if (mi < 10 or cc > 25) else "Moderate" if (mi < 20 or cc > 15 or nest > 4) else "Good"))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Dependency extraction
+# --------------------------------------------------------------------------
+REF_ATTRS = {  # attribute on a repository element -> (target object type, edge kind)
+    "BUSINESS_COMPONENT": ("BUSINESS_COMPONENT", "config: business component"),
+    "PARENT_BUSINESS_COMPONENT": ("BUSINESS_COMPONENT", "config: link parent"),
+    "CHILD_BUSINESS_COMPONENT": ("BUSINESS_COMPONENT", "config: link child"),
+    "BUSINESS_OBJECT": ("BUSINESS_OBJECT", "config: business object"),
+    "APPLET": ("APPLET", "config: applet"),
+    "BUSINESS_SERVICE": ("BUSINESS_SERVICE", "config: business service"),
+}
+_Q = r"""\(\s*["']([^"'\n]+)["']"""
+_RX_SVC = re.compile(r"\.\s*GetService\s*" + _Q)
+_RX_SVC_VAR = re.compile(r"\b(\w+)\s*=\s*[^;=]*?\.\s*GetService\s*" + _Q)
+_RX_INVOKE = re.compile(r"\b(\w+)\s*\.\s*InvokeMethod\s*" + _Q)
+_RX_BO = re.compile(r"\.\s*GetBusObject\s*" + _Q)
+_RX_BC = re.compile(r"\.\s*GetBusComp\s*" + _Q)
+_RX_WF = re.compile(r"""["']ProcessName["']\s*,\s*["']([^"'\n]+)["']""")
+_RX_CALL = re.compile(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(")
+_RX_THIS_CALL = re.compile(r"\bthis\s*\.\s*([A-Za-z_$][\w$]*)\s*\(")
+
+
+def extract_refs(code):
+    """Return (refs, calls, function_names).
+    refs  = [(target_type, target_name, kind, function, line, detail)]
+    calls = [(function, called_identifier, line)] candidates for in-object function calls."""
+    nc, mk = scan(code)
+    funcs = find_functions(mk) or [("(script)", 0, 0, len(mk) - 1)]
+    refs, calls = [], []
+    for fname, s, b, e in funcs:
+        seg = nc[s:e + 1]
+        ln = lambda m, s=s: nc.count("\n", 0, s + m.start()) + 1
+        svc = {m.group(1): m.group(2) for m in _RX_SVC_VAR.finditer(seg)}
+        for m in _RX_SVC.finditer(seg):
+            refs.append(("BUSINESS_SERVICE", m.group(1), "calls service", fname, ln(m), ""))
+        for m in _RX_INVOKE.finditer(seg):
+            if m.group(1) in svc:
+                refs.append(("BUSINESS_SERVICE", svc[m.group(1)], "calls service", fname, ln(m), "method " + m.group(2)))
+        for m in _RX_BO.finditer(seg):
+            refs.append(("BUSINESS_OBJECT", m.group(1), "uses business object", fname, ln(m), ""))
+        for m in _RX_BC.finditer(seg):
+            refs.append(("BUSINESS_COMPONENT", m.group(1), "uses business component", fname, ln(m), ""))
+        for m in _RX_WF.finditer(seg):
+            refs.append(("WORKFLOW_PROCESS", m.group(1), "runs workflow", fname, ln(m), ""))
+        for rx in (_RX_CALL, _RX_THIS_CALL):
+            for m in rx.finditer(seg):
+                if m.group(1) not in JS_KEYWORDS:
+                    calls.append((fname, m.group(1), ln(m)))
+    return refs, calls, [f[0] for f in funcs]
+
+
+# --------------------------------------------------------------------------
+# Auto-fix engine (safe, mechanical fixes only) and rule guidance
+# --------------------------------------------------------------------------
+_QRY = r"(?:ClearToQuery|SetSearchSpec|SetSearchExpr|SetSortSpec|SetViewMode|ExecuteQuery)"
+_LITERAL = r"""(?:null|true|false|-?\d[\w.]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+
+
+def _braceless(prev):
+    """True if the previous code line is an if/for/while/else header without a brace (inserting/removing a
+    statement after it would change what the header controls)."""
+    p = prev.strip()
+    return bool(re.match(r"^(?:\}\s*)?(?:if|for|while)\b.*\)$", p) or re.match(r"^(?:\}\s*)?else(?:\s+if\b.*\))?$", p) or p == "do")
+
+
+def _prev_code(rows, i):
+    for j in range(i - 1, -1, -1):
+        if rows[j][1].strip():
+            return rows[j][1]
+    return ""
+
+
+def _func_ranges(code):
+    nc, mk = scan(code)
+    return [(n, nc.count("\n", 0, s), nc.count("\n", 0, e)) for n, s, _b, e in find_functions(mk)]
+
+
+def _line_fixer(fn):
+    """Run fn(rows) on each function's [original_line, comment_free_line] rows, last function first."""
+    def run(code):
+        nc, _mk = scan(code)
+        rows = [[l, c] for l, c in zip(code.split("\n"), nc.split("\n"))]
+        ranges = [(a, b) for _n, a, b in _func_ranges(code)] or [(0, len(rows) - 1)]
+        total = 0
+        for a, b in reversed(ranges):
+            seg = rows[a:b + 1]
+            total += fn(seg)
+            rows[a:b + 1] = seg
+        return "\n".join(r[0] for r in rows), total
+    return run
+
+
+def _indent(line):
+    return line[:len(line) - len(line.lstrip())]
+
+
+@_line_fixer
+def _fx_trace(seg):
+    n, i = 0, 0
+    while i < len(seg):
+        if re.match(r"^\s*TheApplication\s*\(\s*\)\s*\.\s*(?:Trace|TraceOn)\s*\(.*\)\s*;\s*$", seg[i][1]) \
+                and not _braceless(_prev_code(seg, i)):
+            del seg[i]; n += 1
+        else:
+            i += 1
+    return n
+
+
+def _fx_forwardonly(code):
+    nc, mk = scan(code)
+    edits = []
+    for _n, s, _b, e in find_functions(mk) or [("(script)", 0, 0, len(mk) - 1)]:
+        seg = nc[s:e + 1]
+        if re.search(r"\.\s*(?:PreviousRecord|LastRecord)\s*\(", seg):
+            continue
+        edits += [(s + m.start(1), s + m.end(1)) for m in re.finditer(r"ExecuteQuery\s*\(\s*(ForwardBackward)\s*\)", seg)]
+    for a, b in reversed(edits):
+        code = code[:a] + "ForwardOnly" + code[b:]
+    return code, len(edits)
+
+
+@_line_fixer
+def _fx_activate(seg):
+    n = 0
+    text = "\n".join(r[1] for r in seg)
+    for v in dict.fromkeys(re.findall(r"\b(\w+)\s*\.\s*ExecuteQuery\s*\(", text)):
+        if v == "this":
+            continue
+        qi = next((i for i, r in enumerate(seg) if re.search(r"\b%s\s*\.\s*ExecuteQuery\s*\(" % v, r[1])), None)
+        if qi is None:
+            continue
+        pat = r"""^\s*%s\s*\.\s*ActivateField\s*\(\s*(["'])[^"']*\1\s*\)\s*;\s*$""" % v
+        late = [i for i in range(qi + 1, len(seg)) if re.match(pat, seg[i][1]) and not _braceless(_prev_code(seg, i))]
+        first = next((i for i, r in enumerate(seg) if re.search(r"\b%s\s*\.\s*%s\b" % (v, _QRY), r[1])), None)
+        if not late or first is None or _braceless(_prev_code(seg, first)):
+            continue
+        existing = {r[1].strip() for r in seg[:qi]}
+        moved = [seg[i][1].strip() for i in late]
+        for i in reversed(late):
+            del seg[i]
+        ind = _indent(seg[first][0])
+        seg[first:first] = [[ind + st, st] for st in dict.fromkeys(moved) if st not in existing]
+        n += len(late)
+    return n
+
+
+@_line_fixer
+def _fx_clear(seg):
+    n = 0
+    text = "\n".join(r[1] for r in seg)
+    for v in dict.fromkeys(re.findall(r"\b(\w+)\s*\.\s*ExecuteQuery\s*\(", text)):
+        if v == "this" or re.search(r"\b%s\s*\.\s*ClearToQuery\s*\(" % v, text):
+            continue
+        ins = next((i for i, r in enumerate(seg) if re.search(r"\b%s\s*\.\s*%s\b" % (v, _QRY), r[1])), None)
+        if ins is None or _braceless(_prev_code(seg, ins)):
+            continue
+        stmt = "%s.ClearToQuery();" % v
+        seg.insert(ins, [_indent(seg[ins][0]) + stmt, stmt]); n += 1
+    return n
+
+
+@_line_fixer
+def _fx_unused(seg):
+    text = "\n".join(r[1] for r in seg)
+    n, i = 0, 0
+    while i < len(seg):
+        m = re.match(r"^\s*var\s+(\w+)\s*(?:=\s*%s)?\s*;\s*$" % _LITERAL, seg[i][1])
+        if m and len(re.findall(r"\b%s\b" % m.group(1), text)) == 1 and not _braceless(_prev_code(seg, i)):
+            del seg[i]; n += 1
+        else:
+            i += 1
+    return n
+
+
+def _fx_release(code):
+    nc, mk = scan(code)
+    n = 0
+    for _n, s, b, e in reversed(find_functions(mk)):
+        seg, sm = nc[s:e + 1], mk[s:e + 1]
+        names = []
+        for m in re.finditer(r"\b(\w+)\s*=\s*[^;=]*?\.\s*(?:GetBusObject|GetBusComp|GetService|NewPropertySet)\s*\(", seg):
+            v = m.group(1)
+            if v not in names and not re.search(r"\b%s\s*=\s*null\b" % v, seg):
+                names.append(v)
+        if not names:
+            continue
+        rel = "\n".join("%s = null;" % v for v in reversed(names))        # release in reverse order of creation
+        fin = re.search(r"\bfinally\s*\{", sm)
+        if fin:
+            pos = s + fin.end()
+            code = code[:pos] + "\n" + rel + code[pos:]
+        elif not re.search(r"\btry\b", sm):
+            code = code[:e] + "\n} finally {\n" + rel + "\n}\n" + code[e:]
+            code = code[:b + 1] + "\ntry {\n" + code[b + 1:]
+        else:
+            continue                                                       # try without finally: leave to a human
+        n += len(names)
+    return code, n
+
+
+# key, label, function, server-only
+FIXERS = [
+    ("trace", "Remove debug trace calls", _fx_trace, False),
+    ("forwardonly", "Use ForwardOnly instead of ForwardBackward", _fx_forwardonly, True),
+    ("activate", "Move ActivateField before ExecuteQuery", _fx_activate, True),
+    ("cleartoquery", "Add ClearToQuery before search specs", _fx_clear, True),
+    ("unused", "Remove unused variables", _fx_unused, False),
+    ("release", "Release objects in a finally block", _fx_release, True),
+]
+RULE_FIXKEY = {"Debug trace left in code": "trace", "ForwardBackward cursor not needed": "forwardonly",
+               "ActivateField after ExecuteQuery": "activate", "Missing ClearToQuery": "cleartoquery",
+               "Unused variable": "unused", "Object not released": "release"}
+
+
+def plan_fixes(code, browser=False):
+    """[(key, label, count)] for fixes that would change `code` (expects formatted code)."""
+    out = []
+    for key, label, fn, server_only in FIXERS:
+        if server_only and browser:
+            continue
+        try:
+            _c, n = fn(code)
+        except Exception:  # noqa
+            continue
+        if n:
+            out.append((key, label, n))
+    return out
+
+
+def apply_fixes(code, keys):
+    """Apply the selected fixes in a safe order and re-format. Returns None if the result looks broken."""
+    try:
+        for key, _label, fn, _so in FIXERS:
+            if key in keys:
+                code, _n = fn(code)
+        out = format_escript(code)
+        _nc, mk = scan(out)
+        if mk.count("{") != mk.count("}") or mk.count("(") != mk.count(")") or mk.count("[") != mk.count("]"):
+            return None
+        return out
+    except Exception:  # noqa
+        return None
+
+
+def make_diff(before, after):
+    return "\n".join(difflib.unified_diff(format_escript(before).splitlines(), after.splitlines(),
+                                          "original", "fixed", lineterm="", n=3))
+
+
+RULE_HELP = {
+    "Object not released": dict(
+        why="BusObject, BusComp, Service and PropertySet variables hold memory and database cursors until they are released. "
+            "Unreleased objects pile up for the life of the session and slow the Object Manager.",
+        fix="Set each object variable to null when you are done, in reverse order of creation, inside a finally block so it "
+            "also happens when an error is thrown.",
+        before='var bo = TheApplication().GetBusObject("Contact");\nvar bc = bo.GetBusComp("Contact");\n// ... work ...',
+        after='var bo = null, bc = null;\ntry {\n    bo = TheApplication().GetBusObject("Contact");\n    bc = bo.GetBusComp("Contact");\n'
+              '    // ... work ...\n} finally {\n    bc = null;\n    bo = null;\n}'),
+    "Heavy call inside loop": dict(
+        why="A query or object creation inside a loop runs once per iteration, so a list of 500 items means 500 round trips.",
+        fix="Create BusObjects and Services once before the loop and reuse them. Replace per-item queries with a single query "
+            "(SetSearchExpr with OR conditions) or one query you walk with NextRecord.",
+        before='while (bc.NextRecord()) {\n    var o = TheApplication().GetBusObject("Order");\n    var oc = o.GetBusComp("Order");\n    oc.ExecuteQuery(ForwardOnly);\n}',
+        after='var o = TheApplication().GetBusObject("Order");\nvar oc = o.GetBusComp("Order");\nwhile (bc.NextRecord()) {\n    oc.ClearToQuery();\n    // set the spec for this record, then query\n}'),
+    "Missing ClearToQuery": dict(
+        why="A BusComp remembers earlier search and sort specs. Without ClearToQuery your new criteria silently combine with old ones.",
+        fix="Call ClearToQuery() before setting search specs, then set specs, then ExecuteQuery.",
+        before='bc.SetSearchSpec("Name", "Acme");\nbc.ExecuteQuery(ForwardOnly);',
+        after='bc.ClearToQuery();\nbc.SetSearchSpec("Name", "Acme");\nbc.ExecuteQuery(ForwardOnly);'),
+    "ForwardBackward cursor not needed": dict(
+        why="A ForwardBackward cursor keeps extra state so you can move backward, costing memory and time on large result sets.",
+        fix="Use ForwardOnly unless the code calls PreviousRecord() or LastRecord().",
+        before="bc.ExecuteQuery(ForwardBackward);", after="bc.ExecuteQuery(ForwardOnly);"),
+    "ActivateField after ExecuteQuery": dict(
+        why="Only fields activated before the query are included in the SQL. Activating afterwards has no effect on the cursor, so reads "
+            "return empty values or force an extra query.",
+        fix="Move every ActivateField call above ExecuteQuery.",
+        before='bc.ExecuteQuery(ForwardOnly);\nbc.ActivateField("Email");',
+        after='bc.ActivateField("Email");\nbc.ExecuteQuery(ForwardOnly);'),
+    "Leading wildcard in search": dict(
+        why="A search like '*son' cannot use a database index, so the database scans the whole table.",
+        fix="Search on a prefix ('Smi*'), an exact value, or an indexed field. If a contains-search is unavoidable, restrict it with "
+            "another indexed condition so the scan is small.",
+        before='bc.SetSearchSpec("Last Name", "*son");', after='bc.SetSearchSpec("Last Name", "Smi*");   // prefix search can use an index'),
+    "Concatenated search spec": dict(
+        why="A value containing a quote or special character breaks a concatenated expression and can change what the query matches.",
+        fix="For a single field use SetSearchSpec(field, value). When you need SetSearchExpr, validate or escape the value first.",
+        before='bc.SetSearchExpr("[Name] = \'" + name + "\'");', after='bc.SetSearchSpec("Name", name);'),
+    "Many SetSearchSpec calls": dict(
+        why="Several separate specs are harder to read and AND together implicitly.",
+        fix="Use one SetSearchExpr so the full condition (including OR) is visible in one place.",
+        before='bc.SetSearchSpec("Type", "A");\nbc.SetSearchSpec("Status", "Open");',
+        after='bc.SetSearchExpr("[Type] = \'A\' AND [Status] = \'Open\'");'),
+    "CountRecords usage": dict(
+        why="CountRecords runs a count over the full result set, which is expensive on large tables.",
+        fix="To test for existence use FirstRecord(); to loop use FirstRecord/NextRecord.",
+        before="if (bc.CountRecords() > 0) { ... }", after="if (bc.FirstRecord()) { ... }"),
+    "Debug trace left in code": dict(
+        why="Trace calls cost time on every execution and can leak data into logs.",
+        fix="Remove them, or guard them behind a system preference or log level. (Auto-fix available.)",
+        before='TheApplication().Trace("x=" + x);', after="// removed"),
+    "Hard-coded Row ID": dict(
+        why="Row IDs differ between environments, so the script works in one and fails in another.",
+        fix="Look the record up by a stable key (Name or an LOV value), or store the value in a system preference.",
+        before='bc.SetSearchSpec("Id", "1-2ABC3");', after='bc.SetSearchSpec("Name", TheApplication().GetProfileAttr("DefaultAccountName"));'),
+    "Hard-coded credential": dict(
+        why="Passwords in repository scripts are visible to anyone with Tools access and end up in exports and source control.",
+        fix="Use Siebel's encrypted data sources, a system preference with an encrypted value, or an external vault. Rotate any password that was exposed.",
+        before='var pwd = "Secret123";', after="var pwd = TheApplication().GetSharedGlobal(\"SvcPwd\");   // populated from a secure source"),
+    "OS command execution": dict(
+        why="Clib.system and similar calls run operating-system commands on the Siebel server, a serious security and stability risk.",
+        fix="Replace with a Business Service (EAI file or HTTP transport) or move the work outside the Object Manager. If unavoidable, never pass user input.",
+        before='Clib.system("del " + path);', after="// use EAI File Transport or a dedicated service"),
+    "Repeated TheApplication() calls": dict(
+        why="Each TheApplication() call is a function call; repeating it clutters the code.",
+        fix="Store it once in a local variable.",
+        before="TheApplication().Trace(a);\nTheApplication().GetProfileAttr(b);", after="var app = TheApplication();\napp.GetProfileAttr(b);"),
+    "Use of eval": dict(
+        why="eval is slow, hard to debug, and dangerous when its input is not fully controlled.",
+        fix="Replace with explicit logic, a lookup table or a switch statement.",
+        before='eval("x = " + expr);', after='switch (op) { case "add": x = a + b; break; /* ... */ }'),
+    "No error handling": dict(
+        why="Unhandled errors leave objects unreleased and give users unhelpful messages.",
+        fix="Wrap risky logic in try/catch/finally. Release objects in finally; in catch log or raise a meaningful message.",
+        before="var bc = bo.GetBusComp(\"X\");\nbc.ExecuteQuery(ForwardOnly);",
+        after='try {\n    var bc = bo.GetBusComp("X");\n    bc.ExecuteQuery(ForwardOnly);\n} catch (e) {\n    TheApplication().RaiseErrorText("X query failed: " + e.toString());\n} finally {\n    bc = null;\n}'),
+    "Swallowed exception": dict(
+        why="An empty catch hides failures, so problems surface later and are hard to trace.",
+        fix="Log the error or raise a meaningful message; rethrow if the caller needs to know.",
+        before="catch (e) { }", after='catch (e) {\n    TheApplication().RaiseErrorText("Operation failed: " + e.toString());\n}'),
+    "Large function": dict(
+        why="Long functions are hard to read, test and review.",
+        fix="Split into smaller functions with one purpose each, or move shared logic into a Business Service.",
+        before="function Big() { /* 150 lines */ }", after="function Big() { Validate(); Load(); Save(); }"),
+    "Unused variable": dict(
+        why="Dead variables add noise and may hide a logic mistake.",
+        fix="Delete the declaration. (Auto-fix available for literal initialisers.)", before="var unused = 5;", after="// removed"),
+    "Empty function": dict(
+        why="The engine still invokes an empty script, costing a little time on every event.",
+        fix="Delete the script from the object.", before="function BusComp_Click() { }", after="// delete the script"),
+    "Commented-out code": dict(
+        why="Dead code in comments confuses readers and is never maintained.",
+        fix="Delete it; version control keeps the history.", before="// bc.SetSearchSpec(...);", after="// removed"),
+    "Very large script": dict(
+        why="One huge script is hard to maintain and loaded in full on each call.",
+        fix="Move reusable logic into Business Services and keep event handlers thin.", before="", after=""),
+    "Debug output left in browser script": dict(
+        why="alert() and console.log interrupt users or expose internals.", fix="Remove them from production scripts.", before="alert(x);", after="// removed"),
+    "Very high cyclomatic complexity": dict(
+        why="Many decision paths mean many test cases and a high chance of bugs.",
+        fix="Extract each branch into a named function, replace if/else chains with a switch or lookup, use early returns, and consider a "
+            "workflow for orchestration.",
+        before='if (t == "A") {...} else if (t == "B") {...} else if (t == "C") {...}',
+        after='switch (t) {\n    case "A": HandleA(); break;\n    case "B": HandleB(); break;\n    case "C": HandleC(); break;\n}'),
+    "High cyclomatic complexity": dict(
+        why="Many decision paths make the function hard to test and change.",
+        fix="Split into smaller functions, use early returns and a switch for multi-way branches.", before="", after=""),
+    "Deep nesting": dict(
+        why="Deeply nested blocks are hard to follow.",
+        fix="Use guard clauses (return early) and extract inner blocks into functions.",
+        before="if (a) {\n    if (b) {\n        if (c) { work(); }\n    }\n}",
+        after="if (!a) { return; }\nif (!b) { return; }\nif (!c) { return; }\nwork();"),
+    "Too many parameters": dict(
+        why="Long parameter lists are easy to call wrongly.", fix="Pass a PropertySet holding the related values.",
+        before="function F(a, b, c, d, e, f) { }", after="function F(ps) { var a = ps.GetProperty(\"A\"); /* ... */ }"),
+    "Low maintainability index": dict(
+        why="The function is large and complex enough to be costly to maintain.",
+        fix="Reduce size and complexity: split it, remove duplication, add comments for the non-obvious parts.", before="", after=""),
+    "Heavily scripted object": dict(
+        why="Many scripts on one object slow every event and make behaviour hard to follow.",
+        fix="Replace simple scripts with declarative configuration: calculated fields, user properties, run-time events, workflows.", before="", after=""),
+    "Circular service dependency": dict(
+        why="Services that call each other in a cycle can recurse endlessly and are hard to change.",
+        fix="Move the shared logic into a third service that both call, or pass the needed data in as input.", before="", after=""),
+}
+
+
+def explain_finding(model, f):
+    """Full guidance text for the Findings tab."""
+    h = RULE_HELP.get(f["rule"], {})
+    out = ["[%s] %s" % (f["sev"], f["rule"]),
+           "%s > %s%s" % (f["owner"] or "-", f["method"] or "-", "   (line %d)" % f["line"] if f["line"] else ""),
+           "", "FOUND", "  " + f["tip"]]
+    if h.get("why"):
+        out += ["", "WHY IT MATTERS", "  " + h["why"]]
+    if h.get("fix"):
+        out += ["", "HOW TO FIX", "  " + h["fix"]]
+    if h.get("before"):
+        out += ["", "EXAMPLE", "  Before:"] + ["      " + l for l in h["before"].split("\n")]
+        out += ["  After:"] + ["      " + l for l in h["after"].split("\n")]
+    key = RULE_FIXKEY.get(f["rule"])
+    if key:
+        sc = model.scripts[f["script"]] if f["script"] is not None else None
+        ok = bool(sc and any(k == key for k, _l, _n in sc.get("fixes", [])))
+        out += ["", "AUTO-FIX: " + ("available - see the Fixes tab" if ok else "not available for this occurrence; apply the change manually")]
+    else:
+        out += ["", "AUTO-FIX: not available (needs a human decision)"]
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------
 # SIF model
 # --------------------------------------------------------------------------
+def _keep_attr_whitespace(raw):
+    """XML parsers normalise raw newlines/tabs in attribute values to spaces, which would turn
+    everything after a // comment into one giant comment. Encode them as character references."""
+    def fix(m):
+        v = m.group(2)
+        if b"\n" not in v and b"\r" not in v and b"\t" not in v:
+            return m.group(0)
+        v = v.replace(b"\r\n", b"&#10;").replace(b"\n", b"&#10;").replace(b"\r", b"&#10;").replace(b"\t", b"&#9;")
+        return m.group(1) + v + m.group(3)
+    raw = re.sub(rb'(=\s*")([^"]*)(")', fix, raw)
+    return re.sub(rb"(=\s*')([^']*)(')", fix, raw)
+
+
 def load_xml(path):
     with open(path, "rb") as f:
-        raw = f.read()
+        raw = _keep_attr_whitespace(f.read())
     try:
         return ET.fromstring(raw)
     except ET.ParseError:
@@ -471,6 +948,18 @@ def load_xml(path):
 
 def pretty(tag):
     return tag.replace("_", " ").title()
+
+
+_SHORT = {"BUSINESS_COMPONENT": "BC", "BUSINESS_OBJECT": "BO", "BUSINESS_SERVICE": "Service", "WORKFLOW_PROCESS": "Workflow"}
+
+
+def short_type(tag):
+    return _SHORT.get(tag, pretty(tag))
+
+
+def short_kind(kind):
+    return (kind.replace("config: ", "cfg: ").replace("business component", "BC")
+            .replace("business object", "BO").replace("business service", "service"))
 
 
 def script_of(el):
@@ -486,15 +975,27 @@ class Model:
     def __init__(self, root, fmt=True):
         self.root, self.fmt = root, fmt
         self.scripts, self.findings, self._objf = [], [], []
+        self.defined, self._cfg, self.metrics = set(), [], []
         self.tag_counts = Counter(e.tag for e in root.iter())
         self.tree = self._node(root, None, "")
         self._analyze()
         self._roll(self.tree)
 
-    def _node(self, el, owner, project):
+    def _node(self, el, owner, project, top=None):
         name = el.get("NAME", "")
         if el.tag == "PROJECT":
             project = name
+        if top is None and owner is not None and name and el.tag != "PROJECT" and (
+                owner is self.root or owner.tag in ("PROJECT", "REPOSITORY")):
+            top = el                                   # a top-level repository object
+        if top is not None:
+            tkey = (top.tag, top.get("NAME", ""))
+            if top is el:
+                self.defined.add(tkey)
+            for attr, (dtype, kind) in REF_ATTRS.items():
+                v = el.get(attr)
+                if v and (dtype, v) != tkey:
+                    self._cfg.append((tkey, (dtype, v), kind, ("%s %s" % (pretty(el.tag), name)).strip()))
         node = {"label": "%s: %s" % (pretty(el.tag), name) if name else pretty(el.tag),
                 "el": el, "kids": [], "script": None, "objf": []}
         code = script_of(el)
@@ -506,7 +1007,9 @@ class Model:
                 browser="BROWSER" in el.tag.upper(),
                 owner_type=pretty(owner.tag) if owner is not None else "",
                 owner=owner.get("NAME", "") if owner is not None else "",
-                project=project, code=text, raw=raw, formatted=ok, findings=[]))
+                project=project, code=text, raw=raw, formatted=ok, findings=[], base=None, fixes=[], el=el,
+                src="attr" if (el.get("SCRIPT") or "").strip() else "text",
+                top=(top.tag, top.get("NAME", "")) if top is not None else None))
             node["script"] = len(self.scripts) - 1
         groups = {}
         for ch in el:
@@ -519,7 +1022,7 @@ class Model:
                          "(calculated fields, user properties, run-time events, workflows)." % n_scripts)
             node["objf"].append(f); self._objf.append(f)
         for tag, items in groups.items():
-            kids = [self._node(c, el, project) for c in items]
+            kids = [self._node(c, el, project, top) for c in items]
             if len(kids) > 1:
                 node["kids"].append({"label": "%s (%d)" % (pretty(tag), len(kids)), "el": None,
                                      "kids": kids, "script": None, "objf": []})
@@ -535,7 +1038,119 @@ class Model:
                 f = dict(sev=sev, rule=rule, project=s["project"], owner_type=s["owner_type"],
                          owner=s["owner"], method=method, line=line, tip=tip, script=s["id"])
                 s["findings"].append(f); self.findings.append(f)
+        for s in self.scripts:
+            for mt in compute_metrics(s["code"]):
+                mt.update(script=s["id"], owner=s["owner"], owner_type=s["owner_type"], project=s["project"], sname=s["name"])
+                self.metrics.append(mt)
+                method = s["name"] if mt["name"] in ("(script)", s["name"]) else "%s > %s" % (s["name"], mt["name"])
+                for sev, rule, tip in self._metric_findings(mt):
+                    f = dict(sev=sev, rule=rule, project=s["project"], owner_type=s["owner_type"], owner=s["owner"],
+                             method=method, line=mt["line"], tip=tip, script=s["id"])
+                    s["findings"].append(f); self.findings.append(f)
+        self._build_graph()
+        self.fix_rows = []
+        for sc in self.scripts:
+            if self.fmt and sc["formatted"]:
+                base = sc["code"]
+            else:
+                b, ok = try_format(sc["raw"])
+                base = b if ok else None
+            sc["base"] = base
+            sc["fixes"] = plan_fixes(base, sc["browser"]) if base else []
+            self.fix_rows += [(sc["id"], key, label, n) for key, label, n in sc["fixes"]]
+        for cyc in self.cycles:
+            names = [k[1] for k in cyc]
+            self.findings.append(dict(
+                sev="MEDIUM", rule="Circular service dependency", project="", owner_type="Business Service", owner=names[0],
+                method="", line=0, script=None,
+                tip="Business Services call each other in a cycle: %s -> %s. Break the cycle, for example by moving "
+                    "shared logic into a third service." % (" -> ".join(names), names[0])))
         self.findings.sort(key=lambda f: (SEV_ORDER[f["sev"]], f["owner"], f["method"], f["line"]))
+
+    @staticmethod
+    def _metric_findings(mt):
+        out = []
+        if mt["cc"] > 25:
+            out.append(("HIGH", "Very high cyclomatic complexity", "Complexity %d (over 25): hard to test and maintain. Split into smaller functions or move logic to a Business Service or workflow." % mt["cc"]))
+        elif mt["cc"] > 15:
+            out.append(("MEDIUM", "High cyclomatic complexity", "Complexity %d (over 15). Consider splitting into smaller functions." % mt["cc"]))
+        if mt["nest"] > 4:
+            out.append(("MEDIUM", "Deep nesting", "Nesting depth %d. Use early returns or guard clauses, or extract inner blocks into functions." % mt["nest"]))
+        if mt["params"] > 5:
+            out.append(("LOW", "Too many parameters", "%d parameters. Group related values into a PropertySet." % mt["params"]))
+        if mt["mi"] < 10 and mt["loc"] > 30:
+            out.append(("MEDIUM", "Low maintainability index", "Maintainability index %.1f (below 10 is Poor). Reduce size and complexity." % mt["mi"]))
+        return out
+
+    # ---- dependency graph ----
+    def _build_graph(self):
+        self.nodes, self.edges, self.internal = {}, [], []
+
+        def node(k):
+            self.nodes.setdefault(k, {"type": k[0], "name": k[1], "defined": k in self.defined})
+        for k in self.defined:
+            node(k)
+        for src, dst, kind, detail in self._cfg:
+            node(src); node(dst)
+            self.edges.append(dict(src=src, dst=dst, kind=kind, script=None, line=0, func="", detail=detail))
+        funcs_of, parsed = {}, []
+        for sc in self.scripts:
+            if sc["top"] is None:
+                continue
+            refs, calls, fnames = extract_refs(sc["code"])
+            parsed.append((sc, refs, calls))
+            funcs_of.setdefault(sc["top"], {}).update({n: sc["id"] for n in fnames if n != "(script)"})
+        for sc, refs, calls in parsed:
+            for dtype, dname, kind, func, line, detail in refs:
+                if (dtype, dname) == sc["top"]:
+                    continue
+                node(sc["top"]); node((dtype, dname))
+                self.edges.append(dict(src=sc["top"], dst=(dtype, dname), kind=kind, script=sc["id"], line=line, func=func, detail=detail))
+            fo = funcs_of[sc["top"]]
+            for func, ident, line in calls:
+                if ident in fo and ident != func:
+                    self.internal.append(dict(owner=sc["top"], caller=func, callee=ident, script=sc["id"], line=line, callee_script=fo[ident]))
+        self.out_e, self.in_e = {}, {}
+        for e in self.edges:
+            self.out_e.setdefault(e["src"], []).append(e)
+            self.in_e.setdefault(e["dst"], []).append(e)
+        self.cycles = self._find_cycles()
+
+    def _find_cycles(self):
+        adj = {}
+        for e in self.edges:
+            if e["kind"] == "calls service" and e["src"][0] == "BUSINESS_SERVICE":
+                adj.setdefault(e["src"], set()).add(e["dst"])
+        reach = {}
+        for n in adj:
+            seen, stack = set(), list(adj[n])
+            while stack:
+                x = stack.pop()
+                if x not in seen:
+                    seen.add(x); stack.extend(adj.get(x, ()))
+            reach[n] = seen
+        groups, done = [], set()
+        for n in sorted(reach):
+            if n in reach[n] and n not in done:
+                grp = {x for x in reach[n] if x in reach and n in reach[x]} | {n}
+                done |= grp
+                groups.append(sorted(grp))
+        return groups
+
+    def callers(self, key):
+        return {e["src"] for e in self.in_e.get(key, ()) if e["src"] != key}
+
+    def callees(self, key):
+        return {e["dst"] for e in self.out_e.get(key, ()) if e["dst"] != key}
+
+    def reach(self, key, forward=True):
+        step = self.callees if forward else self.callers
+        seen, stack = set(), [key]
+        while stack:
+            for n in step(stack.pop()):
+                if n != key and n not in seen:
+                    seen.add(n); stack.append(n)
+        return seen
 
     def _roll(self, node):
         c = Counter()
@@ -557,26 +1172,71 @@ COLS = ["sev", "rule", "project", "owner_type", "owner", "method", "line", "tip"
 def write_csv(model, path):
     with open(path, "w", newline="", encoding="utf-8-sig") as fh:
         w = csv.writer(fh)
-        w.writerow(["Severity", "Rule", "Project", "Object Type", "Object", "Script", "Line", "Suggestion"])
+        w.writerow(["Severity", "Rule", "Project", "Object Type", "Object", "Script", "Line", "Suggestion", "How to fix"])
         for f in model.findings:
-            w.writerow([f[c] for c in COLS])
+            w.writerow([f[c] for c in COLS] + [RULE_HELP.get(f["rule"], {}).get("fix", "")])
 
 
 def write_html(model, path, src=""):
     c = Counter(f["sev"] for f in model.findings)
     rows = "".join(
-        "<tr class='%s'>%s</tr>" % (f["sev"], "".join("<td>%s</td>" % html.escape(str(f[k])) for k in COLS))
+        "<tr class='%s'>%s<td>%s</td></tr>" % (f["sev"], "".join("<td>%s</td>" % html.escape(str(f[k])) for k in COLS),
+                                          html.escape(RULE_HELP.get(f["rule"], {}).get("fix", "")))
         for f in model.findings)
     doc = """<!doctype html><meta charset="utf-8"><title>SIF Analysis</title>
 <style>body{font-family:Segoe UI,Arial,sans-serif;margin:24px}table{border-collapse:collapse;width:100%%;font-size:13px}
 td,th{border:1px solid #ddd;padding:5px 8px;text-align:left;vertical-align:top}th{background:#f3f4f6}
 .HIGH{background:%s}.MEDIUM{background:%s}.LOW{background:%s}</style>
 <h2>Siebel SIF analysis</h2><p>%s<br>Scripts analysed: %d &middot; High: %d &middot; Medium: %d &middot; Low: %d</p>
-<table><tr><th>Severity</th><th>Rule</th><th>Project</th><th>Type</th><th>Object</th><th>Script</th><th>Line</th><th>Suggestion</th></tr>%s</table>""" % (
+<table><tr><th>Severity</th><th>Rule</th><th>Project</th><th>Type</th><th>Object</th><th>Script</th><th>Line</th><th>Suggestion</th><th>How to fix</th></tr>%s</table>""" % (
         SEV_BG["HIGH"], SEV_BG["MEDIUM"], SEV_BG["LOW"], html.escape(src), len(model.scripts),
         c["HIGH"], c["MEDIUM"], c["LOW"], rows)
+    m_rows = "".join("<tr class='%s'><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td>%d</td><td>%d</td><td>%d</td><td>%s</td><td>%s</td></tr>" % (
+        {"Poor": "HIGH", "Moderate": "MEDIUM"}.get(m["grade"], ""), html.escape(m["owner"]), html.escape(m["sname"]),
+        html.escape(m["name"]), m["loc"], m["cc"], m["nest"], m["params"], m["mi"], m["grade"])
+        for m in sorted(model.metrics, key=lambda m: -m["cc"]))
+    e_rows = "".join("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
+        html.escape("%s: %s" % (pretty(e["src"][0]), e["src"][1])), html.escape(e["kind"]),
+        html.escape("%s: %s" % (pretty(e["dst"][0]), e["dst"][1])),
+        html.escape(model.scripts[e["script"]]["name"] if e["script"] is not None else ""), e["line"] or "")
+        for e in model.edges)
+    doc += ("<h3>Complexity and maintainability</h3><table><tr><th>Object</th><th>Script</th><th>Function</th><th>LOC</th>"
+            "<th>CC</th><th>Nesting</th><th>Params</th><th>MI</th><th>Grade</th></tr>%s</table>"
+            "<h3>Dependencies</h3><table><tr><th>From</th><th>Kind</th><th>To</th><th>Script</th><th>Line</th></tr>%s</table>" % (m_rows, e_rows))
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(doc)
+
+
+def write_graph(model, path):
+    """Export dependencies as CSV edge list, Graphviz DOT or Mermaid."""
+    ext = os.path.splitext(path)[1].lower()
+    pairs = {}
+    for e in model.edges:
+        if e["src"] != e["dst"]:
+            pairs.setdefault((e["src"], e["dst"]), set()).add(e["kind"])
+    if ext == ".csv":
+        with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.writer(fh)
+            w.writerow(["From type", "From", "To type", "To", "Kind", "Script", "Function", "Line", "Detail"])
+            for e in model.edges:
+                w.writerow([e["src"][0], e["src"][1], e["dst"][0], e["dst"][1], e["kind"],
+                            model.scripts[e["script"]]["name"] if e["script"] is not None else "", e["func"], e["line"] or "", e["detail"]])
+        return
+    used = sorted({k for p in pairs for k in p}, key=lambda k: (k[0], k[1]))
+    ids = {k: "n%d" % i for i, k in enumerate(used)}
+    q = lambda t: t.replace("\\", "/").replace('"', "'")
+    if ext == ".dot":
+        lines = ["digraph SIF {", "  rankdir=LR;", "  node [shape=box, fontname=Helvetica];"]
+        for k in used:
+            lines.append('  %s [label="%s\\n%s"%s];' % (ids[k], q(pretty(k[0])), q(k[1]), "" if model.nodes[k]["defined"] else ", style=dashed"))
+        lines += ['  %s -> %s [label="%s"];' % (ids[a], ids[b], q(", ".join(sorted(kinds)))) for (a, b), kinds in pairs.items()]
+        lines.append("}")
+    else:
+        lines = ["graph LR"]
+        lines += ['  %s["%s: %s"]' % (ids[k], q(pretty(k[0])), q(k[1])) for k in used]
+        lines += ['  %s -->|%s| %s' % (ids[a], q(", ".join(sorted(kinds))), ids[b]) for (a, b), kinds in pairs.items()]
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
 
 
 def summary_text(model, path):
@@ -597,6 +1257,27 @@ def summary_text(model, path):
     out += ["", "LARGEST SCRIPTS"]
     big = sorted(model.scripts, key=lambda s: -s["code"].count("\n"))[:10]
     out += ["  %5d lines  %s > %s" % (s["code"].count("\n") + 1, s["owner"], s["name"]) for s in big] or ["  none"]
+    ms = model.metrics
+    if ms:
+        gc = Counter(m["grade"] for m in ms)
+        out += ["", "COMPLEXITY / MAINTAINABILITY",
+                "  Functions analysed     : %d" % len(ms),
+                "  Average MI / CC        : %.1f / %.1f" % (sum(m["mi"] for m in ms) / len(ms), sum(m["cc"] for m in ms) / len(ms)),
+                "  Poor / Moderate / Good : %d / %d / %d" % (gc["Poor"], gc["Moderate"], gc["Good"]),
+                "  Most complex functions:"]
+        out += ["    CC %-3d LOC %-4d %s > %s" % (m["cc"], m["loc"], m["owner"], m["name"] if m["name"] != "(script)" else m["sname"])
+                for m in sorted(ms, key=lambda m: -m["cc"])[:8]]
+    if model.nodes:
+        ext = sum(1 for n in model.nodes.values() if not n["defined"])
+        unref = [k for k, n in model.nodes.items() if k[0] == "BUSINESS_SERVICE" and n["defined"] and not model.callers(k)]
+        top = [k for k in sorted(model.nodes, key=lambda k: -len(model.callers(k)))[:5] if model.callers(k)]
+        out += ["", "DEPENDENCIES",
+                "  Objects: %d (%d defined here, %d external)    Dependencies: %d" % (
+                    len(model.nodes), len(model.nodes) - ext, ext, len(model.edges)),
+                "  Circular service dependencies  : %d" % len(model.cycles),
+                "  Unreferenced business services : %d" % len(unref),
+                "  Most depended-on objects:"]
+        out += ["    %3d  %s: %s" % (len(model.callers(k)), pretty(k[0]), k[1]) for k in top] or ["    none"]
     out += ["", "ELEMENT TYPES IN FILE"]
     out += ["  %5d  %s" % (n, t) for t, n in model.tag_counts.most_common(12)]
     return "\n".join(out)
@@ -605,14 +1286,31 @@ def summary_text(model, path):
 # --------------------------------------------------------------------------
 # Desktop UI
 # --------------------------------------------------------------------------
+def enable_dpi_awareness():
+    """Tell Windows this app handles high-DPI itself; otherwise it is bitmap-scaled and looks blurry."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)      # system DPI aware
+        except Exception:  # noqa  (older Windows)
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:  # noqa
+        pass
+
+
 class App:
     def __init__(self, root):
         self.root, self.model, self.path = root, None, ""
+        self.sc = max(1.0, root.winfo_fpixels("1i") / 96.0)   # UI scale factor (1.0 = 96 dpi)
+        root.tk.call("tk", "scaling", root.winfo_fpixels("1i") / 72.0)
         self.node_of, self.cur_lines, self.cur_script = {}, {}, None
         self.xml_root, self.cur_findings = None, []
+        self.iid_of, self.dep_cur, self.search_rx, self.srows, self.dep_keys, self.dep_iid, self._cw = {}, None, None, {}, {}, {}, 0
         self.fmt_var = tk.BooleanVar(value=True)
         root.title("Siebel SIF Analyzer")
-        root.geometry("1300x780"); root.minsize(950, 520)
+        root.geometry("%dx%d" % (self.px(1300), self.px(780))); root.minsize(self.px(950), self.px(520))
 
         st = ttk.Style()
         try:
@@ -622,10 +1320,14 @@ class App:
         # Work around Tk 8.6.9 treeview tag-colour bug
         for opt in ("foreground", "background"):
             st.map("Treeview", **{opt: [e for e in st.map("Treeview", query_opt=opt) if e[:2] != ("!disabled", "!selected")]})
-        st.configure("Treeview", rowheight=22)
+        st.configure("Treeview", rowheight=self.px(22))
 
         self._toolbar(); self._body(); self._statusbar()
         root.bind("<Control-o>", lambda e: self.open_file())
+        root.bind("<Control-f>", self.focus_search)
+
+    def px(self, n):
+        return int(n * self.sc)
 
     # ---- layout ----
     def _toolbar(self):
@@ -651,14 +1353,16 @@ class App:
         sy = ttk.Scrollbar(left, command=self.tree.yview); sx = ttk.Scrollbar(left, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
         sx.pack(side="bottom", fill="x"); sy.pack(side="right", fill="y"); self.tree.pack(fill="both", expand=True)
-        self.tree.column("#0", width=380, minwidth=2000, stretch=False)
+        self.tree.column("#0", width=self.px(380), minwidth=self.px(2000), stretch=False)
         for s, col in SEV_FG.items():
             self.tree.tag_configure(s, foreground=col)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
 
         self.nb = ttk.Notebook(pw); pw.add(self.nb, weight=3)
-        self.tab_sum, self.tab_find, self.tab_script, self.tab_det = (ttk.Frame(self.nb) for _ in range(4))
-        for t, n in ((self.tab_sum, "Summary"), (self.tab_find, "Findings"), (self.tab_script, "Script"), (self.tab_det, "Details")):
+        (self.tab_sum, self.tab_find, self.tab_fix, self.tab_met, self.tab_dep, self.tab_srch, self.tab_script, self.tab_det) = (
+            ttk.Frame(self.nb) for _ in range(8))
+        for t, n in ((self.tab_sum, "Summary"), (self.tab_find, "Findings"), (self.tab_met, "Metrics"),
+                     (self.tab_dep, "Dependencies"), (self.tab_srch, "Search"), (self.tab_fix, "Fixes"), (self.tab_script, "Script"), (self.tab_det, "Details")):
             self.nb.add(t, text=n)
 
         self.sum_text = self._text(self.tab_sum, font=("Consolas", 10))
@@ -666,12 +1370,15 @@ class App:
 
         # findings
         cols = ("sev", "rule", "owner", "method", "line")
-        self.ftree = ttk.Treeview(self.tab_find, columns=cols, show="headings", selectmode="browse")
+        fpw = ttk.PanedWindow(self.tab_find, orient="vertical"); fpw.pack(fill="both", expand=True)
+        ftop, fbot = ttk.Frame(fpw), ttk.Frame(fpw)
+        fpw.add(ftop, weight=3); fpw.add(fbot, weight=2)
+        self.ftree = ttk.Treeview(ftop, columns=cols, show="headings", selectmode="browse")
         for c, w in zip(cols, (70, 220, 220, 230, 50)):
             self.ftree.heading(c, text=c.title(), command=lambda c=c: self.sort_findings(c))
-            self.ftree.column(c, width=w, anchor="e" if c == "line" else "w")
-        fs = ttk.Scrollbar(self.tab_find, command=self.ftree.yview); self.ftree.configure(yscrollcommand=fs.set)
-        self.tip = self._text(self.tab_find, height=5, side="bottom", wrap="word", expand=False)
+            self.ftree.column(c, width=self.px(w), anchor="e" if c == "line" else "w")
+        fs = ttk.Scrollbar(ftop, command=self.ftree.yview); self.ftree.configure(yscrollcommand=fs.set)
+        self.tip = self._text(fbot, wrap="word", font=("Consolas", 10), height=8)
         fs.pack(side="right", fill="y"); self.ftree.pack(fill="both", expand=True)
         for s, col in SEV_BG.items():
             self.ftree.tag_configure(s, background=col)
@@ -681,12 +1388,12 @@ class App:
         # script viewer
         self.script_hdr = ttk.Label(self.tab_script, text="Select a script in the skeleton or double-click a finding.", padding=4)
         self.script_hdr.pack(fill="x")
-        self.line_info = ttk.Label(self.tab_script, text="", wraplength=1000, padding=4, foreground="#7c2d12")
+        self.line_info = ttk.Label(self.tab_script, text="", wraplength=self.px(1000), padding=4, foreground="#7c2d12")
         self.line_info.pack(side="bottom", fill="x")
         iss = ttk.Frame(self.tab_script); iss.pack(side="bottom", fill="x")
         self.sissues = ttk.Treeview(iss, columns=("sev", "line", "msg"), show="headings", height=5, selectmode="browse")
         for c, w, an, t in (("sev", 80, "w", "Severity"), ("line", 55, "e", "Line"), ("msg", 900, "w", "Issue and suggestion")):
-            self.sissues.heading(c, text=t); self.sissues.column(c, width=w, anchor=an, stretch=(c == "msg"))
+            self.sissues.heading(c, text=t); self.sissues.column(c, width=self.px(w), anchor=an, stretch=(c == "msg"))
         isb = ttk.Scrollbar(iss, command=self.sissues.yview); self.sissues.configure(yscrollcommand=isb.set)
         isb.pack(side="right", fill="y"); self.sissues.pack(fill="x")
         for sv, col in SEV_BG.items():
@@ -695,7 +1402,7 @@ class App:
         box = ttk.Frame(self.tab_script); box.pack(fill="both", expand=True)
         mono = ("Consolas", 10)
         self.gutter = tk.Text(box, width=6, font=mono, bg="#f3f4f6", fg="#6b7280", bd=0, state="disabled", takefocus=0, cursor="arrow")
-        self.stext = tk.Text(box, font=mono, wrap="none", undo=False, state="disabled", tabs="32")
+        self.stext = tk.Text(box, font=mono, wrap="none", undo=False, state="disabled", tabs=str(self.px(32)))
         sb = ttk.Scrollbar(box, command=lambda *a: (self.gutter.yview(*a), self.stext.yview(*a)))
         sbx = ttk.Scrollbar(box, orient="horizontal", command=self.stext.xview)
         self.stext.configure(yscrollcommand=lambda a, b: (sb.set(a, b), self.gutter.yview_moveto(a)), xscrollcommand=sbx.set)
@@ -707,8 +1414,10 @@ class App:
         for tag, col in (("com", "#6b7280"), ("str", "#047857"), ("kw", "#1d4ed8"), ("sb", "#7c3aed"), ("num", "#b45309")):
             self.stext.tag_configure(tag, foreground=col)
         self.stext.tag_configure("focus", background="#fde047")
+        self.stext.tag_configure("match", background="#4f46e5", foreground="#ffffff")   # above focus so matches stay visible
         self.stext.bind("<ButtonRelease-1>", self.on_script_click)
         self.gutter.bind("<MouseWheel>", lambda e: (self.stext.yview_scroll(-1 * (e.delta // 120), "units"), "break")[1])
+        self._metrics_tab(); self._deps_tab(); self._search_tab(); self._fixes_tab(); self._tree_menu()
 
     def _text(self, parent, side="top", expand=True, **kw):
         kw.setdefault("wrap", "none")
@@ -723,7 +1432,7 @@ class App:
         f = ttk.Frame(self.root); f.pack(fill="x", side="bottom")
         self.status = tk.StringVar(value="Ready. Open a .sif file (Ctrl+O).")
         ttk.Label(f, textvariable=self.status, padding=4).pack(side="left")
-        self.progress = ttk.Progressbar(f, mode="indeterminate", length=120)
+        self.progress = ttk.Progressbar(f, mode="indeterminate", length=self.px(120))
         self.progress.pack(side="right", padx=6)
 
     @staticmethod
@@ -774,8 +1483,15 @@ class App:
         self.xml_root, self.model = val
         self.path = path
         self.file_lbl.config(text=os.path.basename(path))
-        self.tree.delete(*self.tree.get_children()); self.node_of.clear()
+        self.tree.delete(*self.tree.get_children()); self.node_of.clear(); self.iid_of.clear()
         self._insert("", self.model.tree)
+        self.dep_cur = None; self.canvas.delete("all")
+        self.dep_info.config(text="Select an object on the left to see what it uses and what uses it. "
+                                  "Grey/dashed = referenced but not defined in this SIF; red = in a circular dependency.")
+        for t in (self.uses_tree, self.used_tree):
+            t.delete(*t.get_children())
+        self.stree.delete(*self.stree.get_children()); self.s_info.config(text="Search every script and/or object names and attributes.")
+        self.refresh_metrics(); self.refresh_deps(); self.refresh_fixes()
         self._set(self.sum_text, summary_text(self.model, path))
         self.refresh_findings()
         if keep_view and self.cur_script is not None and self.cur_script < len(self.model.scripts):
@@ -797,6 +1513,8 @@ class App:
         worst = next((s for s in ("HIGH", "MEDIUM", "LOW") if node["c"].get(s)), "")
         iid = self.tree.insert(parent, "end", text=label, open=depth < 2, tags=(worst,) if worst else ())
         self.node_of[iid] = node
+        if node["el"] is not None:
+            self.iid_of[id(node["el"])] = iid
         for k in node["kids"]:
             self._insert(iid, k, depth + 1)
 
@@ -829,8 +1547,7 @@ class App:
     def on_finding(self, _e=None):
         f = self._current_finding()
         if f:
-            self._set(self.tip, "[%s] %s\n%s > %s  (line %s)\n\n%s" % (
-                f["sev"], f["rule"], f["owner"], f["method"] or "-", f["line"] or "-", f["tip"]))
+            self._set(self.tip, explain_finding(self.model, f))
 
     def on_finding_open(self, _e=None):
         f = self._current_finding()
@@ -868,7 +1585,7 @@ class App:
         ln = bisect.bisect_right(starts, off)
         return "%d.%d" % (ln, off - starts[ln - 1])
 
-    def show_script(self, sid, line=None):
+    def show_script(self, sid, line=None, hl=None):
         s = self.model.scripts[sid]
         self.cur_script = sid
         state = "formatted" if s["formatted"] else ("original (could not format)" if self.model.fmt else "original")
@@ -877,7 +1594,7 @@ class App:
             s["code"].count("\n") + 1, state, len(s["findings"])))
         code, t = s["code"], self.stext
         t.configure(state="normal"); t.delete("1.0", "end"); t.insert("1.0", code)
-        for tag in ("HIGH", "MEDIUM", "LOW", "focus", "com", "str", "kw", "sb", "num"):
+        for tag in ("HIGH", "MEDIUM", "LOW", "match", "focus", "com", "str", "kw", "sb", "num"):
             t.tag_remove(tag, "1.0", "end")
         starts = [0] + [m.end() for m in re.finditer("\n", code)]
         for kind, text, _nl, pos in tokenize(code):
@@ -893,6 +1610,11 @@ class App:
         worst = {ln: min((f["sev"] for f in fl), key=SEV_ORDER.get) for ln, fl in self.cur_lines.items()}
         for ln, sv in worst.items():
             t.tag_add(sv, "%d.0" % ln, "%d.0 lineend+1c" % ln)
+        if hl is not None:
+            for i, text_line in enumerate(code.split("\n"), 1):
+                for mt in hl.finditer(text_line):
+                    if mt.end() > mt.start():
+                        t.tag_add("match", "%d.%d" % (i, mt.start()), "%d.%d" % (i, mt.end()))
         t.configure(state="disabled")
 
         g = self.gutter
@@ -918,11 +1640,16 @@ class App:
         fl = []
         if line and line > 0:
             t.tag_add("focus", "%d.0" % line, "%d.0 lineend+1c" % line)
-            t.tag_raise("focus"); t.see("%d.0" % line)
+            t.tag_raise("focus"); t.tag_raise("match"); t.see("%d.0" % line)
             fl = self.cur_lines.get(line, [])
-        self.line_info.config(text="\n".join("[%s] %s: %s" % (f["sev"], f["rule"], f["tip"]) for f in fl)
+        self.line_info.config(text="\n".join("[%s] %s: %s%s" % (f["sev"], f["rule"], f["tip"], "  [auto-fix available: Fixes tab]" if self._fixable(f) else "") for f in fl)
                               or ("No findings on line %d." % line if line else
                                   "Coloured lines have findings. Click a line or pick an issue below."))
+
+    def _fixable(self, f):
+        key = RULE_FIXKEY.get(f["rule"])
+        sc = self.model.scripts[f["script"]] if (key and f["script"] is not None) else None
+        return bool(sc and any(k == key for k, _l, _n in sc["fixes"]))
 
     def on_issue(self, _e=None):
         sel = self.sissues.selection()
@@ -931,6 +1658,590 @@ class App:
 
     def on_script_click(self, e):
         self.focus_line(int(self.stext.index("@%d,%d" % (e.x, e.y)).split(".")[0]))
+
+    # ---- shared helper ----
+    @staticmethod
+    def sort_tree(tree, col, state):
+        rev = state.get("col") == col and not state.get("rev", False)
+        state["col"], state["rev"] = col, rev
+
+        def key(i):
+            v = tree.set(i, col)
+            try:
+                return (0, float(v), "")
+            except ValueError:
+                return (1, 0.0, v.lower())
+        for pos, i in enumerate(sorted(tree.get_children(), key=key, reverse=rev)):
+            tree.move(i, "", pos)
+
+    # ---- metrics tab ----
+    def _metrics_tab(self):
+        self._sort_met = {}
+        bar = ttk.Frame(self.tab_met, padding=(6, 4)); bar.pack(fill="x")
+        self.met_info = ttk.Label(bar, text="Open a SIF file to see complexity and maintainability metrics.")
+        self.met_info.pack(side="left")
+        self.met_grade, self.met_q = tk.StringVar(value="All"), tk.StringVar()
+        cb = ttk.Combobox(bar, textvariable=self.met_grade, values=["All", "Poor", "Moderate", "Good"], width=10, state="readonly")
+        cb.pack(side="right"); ttk.Label(bar, text="Grade:").pack(side="right", padx=4)
+        ttk.Entry(bar, textvariable=self.met_q, width=22).pack(side="right", padx=8)
+        ttk.Label(bar, text="Filter:").pack(side="right")
+        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_metrics())
+        self.met_q.trace_add("write", lambda *a: self.refresh_metrics())
+        ttk.Label(self.tab_met, padding=(6, 3), foreground="#555", wraplength=self.px(1000),
+                  text="CC = cyclomatic complexity (decision points + 1). Nesting = deepest block level. "
+                       "MI = maintainability index 0-100. Grade is the worst of: MI (Poor < 10, Moderate < 20), CC (Poor > 25, Moderate > 15), nesting (Moderate > 4). "
+                       "Click a header to sort; double-click a row to open the function.").pack(side="bottom", fill="x")
+        cols = ("owner", "script", "func", "loc", "cc", "nest", "params", "mi", "grade")
+        heads = ("Object", "Script", "Function", "LOC", "CC", "Nesting", "Params", "MI", "Grade")
+        self.mtree = ttk.Treeview(self.tab_met, columns=cols, show="headings", selectmode="browse")
+        for c, h, w in zip(cols, heads, (200, 210, 210, 55, 50, 65, 60, 60, 80)):
+            self.mtree.heading(c, text=h, command=lambda c=c: self.sort_tree(self.mtree, c, self._sort_met))
+            self.mtree.column(c, width=self.px(w), anchor="w" if c in ("owner", "script", "func", "grade") else "e")
+        sb = ttk.Scrollbar(self.tab_met, command=self.mtree.yview); self.mtree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); self.mtree.pack(fill="both", expand=True)
+        self.mtree.tag_configure("Poor", background=SEV_BG["HIGH"])
+        self.mtree.tag_configure("Moderate", background=SEV_BG["MEDIUM"])
+        self.mtree.bind("<Double-1>", self.on_metric_open)
+
+    def refresh_metrics(self):
+        self.mtree.delete(*self.mtree.get_children())
+        if not self.model:
+            return
+        g, q = self.met_grade.get(), self.met_q.get().lower().strip()
+        ms = self.model.metrics
+        for i, m in enumerate(ms):
+            if g != "All" and m["grade"] != g:
+                continue
+            if q and q not in ("%s %s %s" % (m["owner"], m["sname"], m["name"])).lower():
+                continue
+            self.mtree.insert("", "end", iid=str(i), tags=(m["grade"],), values=(
+                m["owner"], m["sname"], m["name"], m["loc"], m["cc"], m["nest"], m["params"], m["mi"], m["grade"]))
+        if ms:
+            gc = Counter(m["grade"] for m in ms)
+            self.met_info.config(text="%d functions | avg MI %.1f | avg CC %.1f | max CC %d | Poor %d, Moderate %d, Good %d" % (
+                len(ms), sum(m["mi"] for m in ms) / len(ms), sum(m["cc"] for m in ms) / len(ms),
+                max(m["cc"] for m in ms), gc["Poor"], gc["Moderate"], gc["Good"]))
+        else:
+            self.met_info.config(text="No scripts found.")
+
+    def on_metric_open(self, _e=None):
+        sel = self.mtree.selection()
+        if sel:
+            m = self.model.metrics[int(sel[0])]
+            self.show_script(m["script"], m["line"])
+
+    # ---- dependencies tab ----
+    def _deps_tab(self):
+        pw = ttk.PanedWindow(self.tab_dep, orient="horizontal"); pw.pack(fill="both", expand=True)
+        left = ttk.Frame(pw); pw.add(left, weight=1)
+        bar = ttk.Frame(left, padding=4); bar.pack(fill="x")
+        self.dep_q, self.dep_type, self.dep_unref = tk.StringVar(), tk.StringVar(value="All"), tk.BooleanVar(value=False)
+        ttk.Entry(bar, textvariable=self.dep_q, width=14).pack(side="left")
+        self.dep_cb = ttk.Combobox(bar, textvariable=self.dep_type, values=["All"], width=15, state="readonly")
+        self.dep_cb.pack(side="left", padx=4)
+        ttk.Checkbutton(bar, text="Unreferenced only", variable=self.dep_unref, command=self.refresh_deps).pack(side="left")
+        self.dep_cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_deps())
+        self.dep_q.trace_add("write", lambda *a: self.refresh_deps())
+        self._sort_dep = {}
+        cols = ("type", "name", "out", "in", "def")
+        self.dtree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
+        for c, h, w in zip(cols, ("Type", "Name", "Uses", "Used by", "In SIF"), (70, 160, 42, 62, 52)):
+            self.dtree.heading(c, text=h, command=lambda c=c: self.sort_tree(self.dtree, c, self._sort_dep))
+            self.dtree.column(c, width=self.px(w), anchor="e" if c in ("out", "in") else "w", stretch=(c == "name"))
+        sb = ttk.Scrollbar(left, command=self.dtree.yview); self.dtree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); self.dtree.pack(fill="both", expand=True)
+        self.dtree.tag_configure("ext", foreground="#6b7280"); self.dtree.tag_configure("cyc", foreground="#b91c1c")
+        self.dtree.bind("<<TreeviewSelect>>", self.on_dep_select)
+
+        right = ttk.Frame(pw); pw.add(right, weight=3)
+        head = ttk.Frame(right, padding=4); head.pack(fill="x")
+        ttk.Button(head, text="Export graph...", command=self.export_graph).pack(side="right")
+        ttk.Button(head, text="Find in scripts", command=self.dep_find).pack(side="right", padx=6)
+        self.dep_info = ttk.Label(head, text="Select an object on the left to see what it uses and what uses it. "
+                                  "Grey/dashed = referenced but not defined in this SIF; red = in a circular dependency.",
+                                  justify="left", wraplength=self.px(620))
+        self.dep_info.pack(side="left", fill="x", expand=True)
+        vp = ttk.PanedWindow(right, orient="vertical"); vp.pack(fill="both", expand=True)
+        cf = ttk.Frame(vp); vp.add(cf, weight=3)
+        self.canvas = tk.Canvas(cf, bg="white", highlightthickness=0)
+        csb = ttk.Scrollbar(cf, command=self.canvas.yview); self.canvas.configure(yscrollcommand=csb.set)
+        csb.pack(side="right", fill="y"); self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", self._on_canvas_resize)
+        self.canvas.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(-1 * (e.delta // 120), "units"))
+        lists = ttk.Frame(vp); vp.add(lists, weight=2)
+        lists.columnconfigure(0, weight=1); lists.columnconfigure(1, weight=1); lists.rowconfigure(1, weight=1)
+        self.uses_tree = self._dep_list(lists, 0, "Uses (depends on)")
+        self.used_tree = self._dep_list(lists, 1, "Used by")
+
+    def _dep_list(self, parent, col, title):
+        ttk.Label(parent, text=title, font=("TkDefaultFont", 9, "bold"), padding=(4, 2)).grid(row=0, column=col, sticky="w")
+        f = ttk.Frame(parent); f.grid(row=1, column=col, sticky="nsew")
+        t = ttk.Treeview(f, columns=("kind", "obj", "where"), show="headings", selectmode="browse")
+        for c, h, w in (("kind", "Kind", 90), ("obj", "Object", 125), ("where", "Where (double-click to open)", 170)):
+            t.heading(c, text=h); t.column(c, width=self.px(w), stretch=(c == "where"))
+        sb = ttk.Scrollbar(f, command=t.yview); t.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); t.pack(fill="both", expand=True)
+        t.rows = {}
+        t.bind("<Double-1>", lambda e, t=t: self.on_dep_row(t))
+        return t
+
+    def refresh_deps(self):
+        self.dtree.delete(*self.dtree.get_children())
+        self.dep_keys, self.dep_iid = {}, {}
+        if not self.model:
+            return
+        m = self.model
+        self.dep_cb.configure(values=["All"] + sorted({short_type(k[0]) for k in m.nodes}))
+        q, ty, unref = self.dep_q.get().lower().strip(), self.dep_type.get(), self.dep_unref.get()
+        cyc = {k for c in m.cycles for k in c}
+        for i, (k, nd) in enumerate(sorted(m.nodes.items(), key=lambda kv: (short_type(kv[0][0]), kv[0][1].lower()))):
+            outs, ins = m.callees(k), m.callers(k)
+            if ty != "All" and short_type(k[0]) != ty:
+                continue
+            if q and q not in ("%s %s" % (short_type(k[0]), k[1])).lower():
+                continue
+            if unref and (ins or not nd["defined"]):
+                continue
+            tags = ("cyc",) if k in cyc else (() if nd["defined"] else ("ext",))
+            iid = str(i)
+            self.dtree.insert("", "end", iid=iid, tags=tags, values=(
+                short_type(k[0]), k[1], len(outs), len(ins), "yes" if nd["defined"] else "no"))
+            self.dep_keys[iid], self.dep_iid[k] = k, iid
+
+    def on_dep_select(self, _e=None):
+        sel = self.dtree.selection()
+        if sel:
+            self.show_dep(self.dep_keys[sel[0]])
+
+    def select_dep(self, key):
+        if key not in self.dep_iid:
+            self.dep_q.set(""); self.dep_type.set("All"); self.dep_unref.set(False)
+            self.refresh_deps()
+        iid = self.dep_iid.get(key)
+        if not iid:
+            return
+        self.dtree.see(iid)
+        if self.dtree.selection() == (iid,):
+            self.show_dep(key)
+        else:
+            self.dtree.selection_set(iid)
+
+    def where_text(self, e):
+        if e["script"] is None:
+            return e["detail"]
+        s = self.model.scripts[e["script"]]
+        return "%s : line %d%s" % (s["name"], e["line"], " (%s)" % e["detail"] if e["detail"] else "")
+
+    def show_dep(self, key):
+        m = self.model
+        if not m or key not in m.nodes:
+            return
+        self.dep_cur = key
+        fwd, back = m.reach(key, True), m.reach(key, False)
+        outs = sorted((e for e in m.out_e.get(key, ()) if e["dst"] != key), key=lambda e: (e["dst"][1].lower(), e["line"]))
+        ins = sorted((e for e in m.in_e.get(key, ()) if e["src"] != key), key=lambda e: (e["src"][1].lower(), e["line"]))
+        txt = "%s: %s%s\nUses %d object(s), %d transitively  |  Used by %d object(s); a change here can impact %d object(s) transitively." % (
+            pretty(key[0]), key[1], "" if m.nodes[key]["defined"] else "   (not defined in this SIF)",
+            len(m.callees(key)), len(fwd), len(m.callers(key)), len(back))
+        cyc = next((c for c in m.cycles if key in c), None)
+        if cyc:
+            txt += "\nCircular dependency: %s -> %s" % (" -> ".join(k[1] for k in cyc), cyc[0][1])
+        self.dep_info.config(text=txt)
+        for t in (self.uses_tree, self.used_tree):
+            t.delete(*t.get_children()); t.rows = {}
+        for e in outs:
+            iid = self.uses_tree.insert("", "end", values=(short_kind(e["kind"]), "%s: %s" % (short_type(e["dst"][0]), e["dst"][1]), self.where_text(e)))
+            self.uses_tree.rows[iid] = (e["script"], e["line"], e["dst"])
+        for it in m.internal:
+            if it["owner"] == key:
+                iid = self.uses_tree.insert("", "end", values=("calls function", it["callee"] + "()", "%s : line %d" % (it["caller"], it["line"])))
+                self.uses_tree.rows[iid] = (it["script"], it["line"], None)
+        for e in ins:
+            iid = self.used_tree.insert("", "end", values=(short_kind(e["kind"]), "%s: %s" % (short_type(e["src"][0]), e["src"][1]), self.where_text(e)))
+            self.used_tree.rows[iid] = (e["script"], e["line"], e["src"])
+        self.draw_graph(key)
+
+    def on_dep_row(self, t):
+        sel = t.selection()
+        if not sel:
+            return
+        script, line, other = t.rows.get(sel[0], (None, 0, None))
+        if script is not None:
+            self.show_script(script, line)
+        elif other:
+            self.select_dep(other)
+
+    def _on_canvas_resize(self, e):
+        if self.dep_cur and abs(e.width - self._cw) > 4:
+            self._cw = e.width
+            self.draw_graph(self.dep_cur)
+
+    def draw_graph(self, key):
+        c, m = self.canvas, self.model
+        c.delete("all")
+        W = max(c.winfo_width(), self.px(480))
+
+        def uniq(edges, side):
+            d = {}
+            for e in edges:
+                if e[side] != key:
+                    d.setdefault(e[side], []).append(e["kind"])
+            return sorted(d.items(), key=lambda kv: (kv[0][0], kv[0][1].lower()))
+        ins, outs = uniq(m.in_e.get(key, ()), "src"), uniq(m.out_e.get(key, ()), "dst")
+        cap = 14
+        bh, gap, top = self.px(42), self.px(10), self.px(26)
+        bw = max(self.px(110), min(self.px(230), (W - self.px(28) - 2 * self.px(110)) // 3))
+        rows = max(min(len(ins), cap) + (len(ins) > cap), min(len(outs), cap) + (len(outs) > cap), 1)
+        H = max(top + rows * (bh + gap) + gap, c.winfo_height())
+        xl, xc, xr = self.px(14), (W - bw) // 2, W - bw - self.px(14)
+        cy = top + (H - top) // 2
+        f_norm, f_bold, f_small = ("TkDefaultFont", 9), ("TkDefaultFont", 9, "bold"), ("TkDefaultFont", 8)
+        c.create_text(xl, self.px(10), anchor="w", text="USED BY", fill="#6b7280", font=("TkDefaultFont", 8, "bold"))
+        c.create_text(xr + bw, self.px(10), anchor="e", text="USES", fill="#6b7280", font=("TkDefaultFont", 8, "bold"))
+
+        def box(k, x, y, tag, center=False):
+            nd = m.nodes[k]
+            c.create_rectangle(x, y, x + bw, y + bh, fill=TYPE_COLORS.get(k[0], "#f3f4f6") if nd["defined"] else "#f3f4f6",
+                               outline="#1d4ed8" if center else "#6b7280", width=3 if center else 1,
+                               dash=() if nd["defined"] else (4, 3), tags=(tag,))
+            lim = max(12, bw // self.px(7))
+            name = k[1] if len(k[1]) <= lim else k[1][:lim - 1] + "..."
+            c.create_text(x + bw // 2, y + bh // 2, text="%s\n%s" % (pretty(k[0]), name), font=f_bold if center else f_norm,
+                          tags=(tag,), justify="center")
+
+        def arrow(x1, y1, x2, y2, kinds):
+            c.create_line(x1, y1, x2, y2, arrow="last", fill="#4b5563", width=1.5)
+            uk = sorted(set(kinds))
+            c.create_text((x1 + x2) // 2, (y1 + y2) // 2 - self.px(7), text=short_kind(uk[0]) + (" +%d" % (len(uk) - 1) if len(uk) > 1 else ""),
+                          fill="#6b7280", font=f_small)
+
+        def column(items, x, side):
+            n = min(len(items), cap)
+            total = n + (len(items) > cap)
+            y0 = cy - (total * (bh + gap) - gap) // 2
+            for i, (k, kinds) in enumerate(items[:cap]):
+                y, tag = y0 + i * (bh + gap), "n%s%d" % (side, i)
+                if side == "i":
+                    arrow(x + bw, y + bh // 2, xc, cy, kinds)
+                else:
+                    arrow(xc + bw, cy, x, y + bh // 2, kinds)
+                box(k, x, y, tag)
+                c.tag_bind(tag, "<Button-1>", lambda e, k=k: self.select_dep(k))
+                c.tag_bind(tag, "<Enter>", lambda e: c.configure(cursor="hand2"))
+                c.tag_bind(tag, "<Leave>", lambda e: c.configure(cursor=""))
+            if len(items) > cap:
+                c.create_text(x + bw // 2, y0 + n * (bh + gap) + bh // 2, fill="#6b7280", font=f_small,
+                              text="+ %d more (see the lists below)" % (len(items) - cap))
+        column(ins, xl, "i")
+        column(outs, xr, "o")
+        box(key, xc, cy - bh // 2, "center", True)
+        c.configure(scrollregion=(0, 0, W, H))
+        c.yview_moveto(0)
+
+    def dep_find(self):
+        if self.dep_cur:
+            self.s_q.set(self.dep_cur[1]); self.s_word.set(True); self.s_re.set(False); self.s_scope.set("Scripts")
+            self.nb.select(self.tab_srch); self.run_search()
+
+    def export_graph(self):
+        if not self.model or not self.model.edges:
+            messagebox.showinfo("Nothing to export", "No dependencies were found in this file."); return
+        p = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="sif_dependencies",
+                                         filetypes=[("CSV edge list", "*.csv"), ("Graphviz DOT", "*.dot"), ("Mermaid diagram", "*.mmd")])
+        if p:
+            write_graph(self.model, p)
+            self.status.set("Graph saved: %s" % p)
+
+    # ---- search tab ----
+    def _search_tab(self):
+        self._sort_srch = {}
+        bar = ttk.Frame(self.tab_srch, padding=6); bar.pack(fill="x")
+        self.s_q, self.s_scope = tk.StringVar(), tk.StringVar(value="Scripts")
+        self.s_case, self.s_word, self.s_re, self.s_nocom = (tk.BooleanVar(value=False) for _ in range(4))
+        self.s_entry = ttk.Entry(bar, textvariable=self.s_q, width=38)
+        self.s_entry.pack(side="left")
+        self.s_entry.bind("<Return>", lambda e: self.run_search())
+        ttk.Button(bar, text="Search", command=self.run_search).pack(side="left", padx=6)
+        for text, var in (("Match case", self.s_case), ("Whole word", self.s_word), ("Regex", self.s_re), ("Skip comments", self.s_nocom)):
+            ttk.Checkbutton(bar, text=text, variable=var).pack(side="left", padx=4)
+        ttk.Combobox(bar, textvariable=self.s_scope, values=["Scripts", "Names & attributes", "Both"], width=18, state="readonly").pack(side="left", padx=6)
+        self.s_info = ttk.Label(self.tab_srch, padding=(8, 0, 8, 4), foreground="#555",
+                                text="Search every script (as displayed) and/or object names and attributes. Ctrl+F jumps here. "
+                                     "Double-click a result to open it.")
+        self.s_info.pack(fill="x")
+        cols = ("kind", "where", "line", "text")
+        self.stree = ttk.Treeview(self.tab_srch, columns=cols, show="headings", selectmode="browse")
+        for c, h, w in zip(cols, ("Kind", "Where", "Line", "Match"), (70, 330, 55, 700)):
+            self.stree.heading(c, text=h, command=lambda c=c: self.sort_tree(self.stree, c, self._sort_srch))
+            self.stree.column(c, width=self.px(w), anchor="e" if c == "line" else "w", stretch=(c == "text"))
+        sb = ttk.Scrollbar(self.tab_srch, command=self.stree.yview); self.stree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); self.stree.pack(fill="both", expand=True)
+        self.stree.bind("<Double-1>", self.on_search_open)
+
+    def focus_search(self, _e=None):
+        self.nb.select(self.tab_srch)
+        self.s_entry.focus_set(); self.s_entry.select_range(0, "end")
+
+    def run_search(self):
+        self.stree.delete(*self.stree.get_children()); self.srows = {}
+        if not self.model:
+            self.s_info.config(text="Open a SIF file first."); return
+        q = self.s_q.get()
+        if not q:
+            return
+        pat = q if self.s_re.get() else re.escape(q)
+        if self.s_word.get():
+            pat = r"(?<![\w$])(?:%s)(?![\w$])" % pat
+        try:
+            rx = re.compile(pat, 0 if self.s_case.get() else re.I)
+        except re.error as ex:
+            self.s_info.config(text="Invalid regular expression: %s" % ex); return
+        self.search_rx = rx
+        scope, cap, n, hit_scripts, trunc = self.s_scope.get(), 5000, 0, set(), False
+        if scope in ("Scripts", "Both"):
+            for s in self.model.scripts:
+                orig = s["code"].split("\n")
+                hay = scan(s["code"])[0].split("\n") if self.s_nocom.get() else orig
+                for ln, (h, o) in enumerate(zip(hay, orig), 1):
+                    if rx.search(h):
+                        if n >= cap:
+                            trunc = True; break
+                        iid = self.stree.insert("", "end", values=("Script", "%s > %s" % (s["owner"], s["name"]), ln, o.strip()[:300]))
+                        self.srows[iid] = ("script", s["id"], ln); n += 1; hit_scripts.add(s["id"])
+                if trunc:
+                    break
+        if scope in ("Names & attributes", "Both") and not trunc:
+            for el in self.xml_root.iter():
+                for k, v in el.attrib.items():
+                    if k != "SCRIPT" and rx.search(v):
+                        if n >= cap:
+                            trunc = True; break
+                        iid = self.stree.insert("", "end", values=("Object", "%s: %s" % (pretty(el.tag), el.get("NAME", "")), "", "%s = %s" % (k, v[:200])))
+                        self.srows[iid] = ("el", el, 0); n += 1
+                if trunc:
+                    break
+        self.s_info.config(text="%d match%s%s%s" % (
+            n, "" if n == 1 else "es", " in %d script%s" % (len(hit_scripts), "" if len(hit_scripts) == 1 else "s") if hit_scripts else "",
+            "  (stopped at %d results; refine the search)" % cap if trunc else ""))
+        self.status.set("Search: %d matches" % n)
+
+    def on_search_open(self, _e=None):
+        sel = self.stree.selection()
+        if not sel:
+            return
+        kind, ref, ln = self.srows[sel[0]]
+        if kind == "script":
+            self.show_script(ref, ln, hl=self.search_rx)
+        else:
+            self.goto_element(ref)
+
+    def goto_element(self, el):
+        iid = self.iid_of.get(id(el))
+        if iid:
+            self.tree.selection_set(iid); self.tree.see(iid); self.tree.focus(iid)
+
+    # ---- skeleton context menu ----
+    def _tree_menu(self):
+        self.ctx = tk.Menu(self.root, tearoff=0)
+        self.ctx.add_command(label="Find usages in scripts", command=self.ctx_find)
+        self.ctx.add_command(label="Show in Dependencies", command=self.ctx_deps)
+        self.ctx_node = None
+        self.tree.bind("<Button-3>", self.on_tree_menu)
+
+    def on_tree_menu(self, e):
+        iid = self.tree.identify_row(e.y)
+        node = self.node_of.get(iid)
+        if node and node["el"] is not None:
+            self.tree.selection_set(iid)
+            self.ctx_node = node
+            self.ctx.tk_popup(e.x_root, e.y_root)
+
+    def ctx_find(self):
+        name = self.ctx_node["el"].get("NAME", "") if self.ctx_node else ""
+        if name:
+            self.s_q.set(name); self.s_word.set(True); self.s_re.set(False); self.s_scope.set("Both")
+            self.nb.select(self.tab_srch); self.run_search()
+
+    def ctx_deps(self):
+        el = self.ctx_node["el"] if self.ctx_node else None
+        key = (el.tag, el.get("NAME", "")) if el is not None else None
+        if key and self.model and key in self.model.nodes:
+            self.nb.select(self.tab_dep); self.select_dep(key)
+        else:
+            self.status.set("No dependencies recorded for this element (only top-level objects are tracked).")
+
+    # ---- fixes tab ----
+    def _fixes_tab(self):
+        self.fix_on = {}
+        bar = ttk.Frame(self.tab_fix, padding=6); bar.pack(fill="x")
+        self.fix_info = ttk.Label(bar, text="Open a SIF file to see suggested automatic fixes.")
+        self.fix_info.pack(side="left")
+        ttk.Button(bar, text="Export fixed SIF...", command=self.export_fixed_sif).pack(side="right")
+        ttk.Button(bar, text="Export fixed scripts...", command=self.export_fixed_scripts).pack(side="right", padx=6)
+        ttk.Button(bar, text="Select none", command=lambda: self.fix_select(False)).pack(side="right")
+        ttk.Button(bar, text="Select all", command=lambda: self.fix_select(True)).pack(side="right", padx=6)
+        self.fix_fmt_all = tk.BooleanVar(value=False)
+        ttk.Checkbutton(self.tab_fix, text="Also write formatted code for scripts that have no fixes",
+                        variable=self.fix_fmt_all).pack(anchor="w", padx=8)
+        ttk.Label(self.tab_fix, foreground="#555", padding=(8, 0, 8, 4), wraplength=self.px(1000),
+                  text="Only safe, mechanical fixes are offered. Tick the ones to apply (click the Apply column or press Space); "
+                       "click a row to preview its diff. Fixes are never applied to your open file: they are written to a NEW file. "
+                       "Review the diff and test in a non-production repository before importing.").pack(fill="x")
+        pw = ttk.PanedWindow(self.tab_fix, orient="vertical"); pw.pack(fill="both", expand=True)
+        top = ttk.Frame(pw); pw.add(top, weight=1)
+        cols = ("on", "owner", "script", "fix", "count")
+        self.fxtree = ttk.Treeview(top, columns=cols, show="headings", selectmode="browse")
+        for c, h, w in zip(cols, ("Apply", "Object", "Script", "Fix", "Count"), (55, 200, 200, 330, 55)):
+            self.fxtree.heading(c, text=h)
+            self.fxtree.column(c, width=self.px(w), anchor="center" if c in ("on", "count") else "w", stretch=(c == "fix"))
+        sb = ttk.Scrollbar(top, command=self.fxtree.yview); self.fxtree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); self.fxtree.pack(fill="both", expand=True)
+        self.fxtree.bind("<Button-1>", self.on_fix_click)
+        self.fxtree.bind("<space>", lambda e: self._toggle_fix(self.fxtree.focus()))
+        self.fxtree.bind("<<TreeviewSelect>>", self.on_fix_select)
+        bot = ttk.Frame(pw); pw.add(bot, weight=2)
+        self.diff = tk.Text(bot, font=("Consolas", 10), wrap="none", state="disabled")
+        dsb = ttk.Scrollbar(bot, command=self.diff.yview); dsx = ttk.Scrollbar(bot, orient="horizontal", command=self.diff.xview)
+        self.diff.configure(yscrollcommand=dsb.set, xscrollcommand=dsx.set)
+        dsx.pack(side="bottom", fill="x"); dsb.pack(side="right", fill="y"); self.diff.pack(fill="both", expand=True)
+        self.diff.tag_configure("add", background="#dcfce7"); self.diff.tag_configure("del", background="#fee2e2")
+        self.diff.tag_configure("hdr", foreground="#6b7280")
+
+    def refresh_fixes(self):
+        self.fxtree.delete(*self.fxtree.get_children()); self.fix_on = {}
+        self._set(self.diff, "")
+        if not self.model:
+            return
+        self.fix_rows = self.model.fix_rows
+        for i, (sid, key, label, n) in enumerate(self.fix_rows):
+            s = self.model.scripts[sid]
+            self.fix_on[str(i)] = True
+            self.fxtree.insert("", "end", iid=str(i), values=("[x]", s["owner"], s["name"], label, n))
+        self._fix_summary()
+
+    def _fix_summary(self):
+        rows = self.model.fix_rows if self.model else []
+        sel = sum(1 for v in self.fix_on.values() if v)
+        scripts = len({r[0] for r in rows})
+        self.fix_info.config(text="%d fixes available in %d scripts | %d selected" % (len(rows), scripts, sel) if rows
+                             else "No automatic fixes available for this file.")
+
+    def _toggle_fix(self, iid):
+        if iid in self.fix_on:
+            self.fix_on[iid] = not self.fix_on[iid]
+            self.fxtree.set(iid, "on", "[x]" if self.fix_on[iid] else "[ ]")
+            self._fix_summary()
+
+    def fix_select(self, flag):
+        for iid in self.fix_on:
+            self.fix_on[iid] = flag
+            self.fxtree.set(iid, "on", "[x]" if flag else "[ ]")
+        self._fix_summary()
+
+    def on_fix_click(self, e):
+        if self.fxtree.identify_region(e.x, e.y) == "cell" and self.fxtree.identify_column(e.x) == "#1":
+            self._toggle_fix(self.fxtree.identify_row(e.y))
+
+    def on_fix_select(self, _e=None):
+        sel = self.fxtree.selection()
+        if not sel:
+            return
+        sid, key, label, n = self.fix_rows[int(sel[0])]
+        s = self.model.scripts[sid]
+        fixed = apply_fixes(s["base"], {key})
+        d = self.diff
+        d.configure(state="normal"); d.delete("1.0", "end")
+        if fixed is None:
+            d.insert("end", "This fix could not be applied safely to this script.")
+        else:
+            d.insert("end", "%s > %s : %s\n\n" % (s["owner"], s["name"], label), "hdr")
+            for line in make_diff(s["base"], fixed).split("\n"):
+                tag = "add" if line.startswith("+") and not line.startswith("+++") else \
+                      "del" if line.startswith("-") and not line.startswith("---") else \
+                      "hdr" if line.startswith(("@@", "+++", "---")) else ""
+                d.insert("end", line + "\n", tag)
+        d.configure(state="disabled")
+
+    def _selected_fixes(self):
+        plan = {}
+        for iid, on in self.fix_on.items():
+            if on:
+                sid, key, _l, _n = self.fix_rows[int(iid)]
+                plan.setdefault(sid, set()).add(key)
+        return plan
+
+    def _build_fixed(self):
+        """{script id: fixed code} for selected fixes (plus formatted code if requested)."""
+        out, skipped = {}, []
+        plan = self._selected_fixes()
+        for s in self.model.scripts:
+            code = None
+            if s["id"] in plan:
+                code = apply_fixes(s["base"], plan[s["id"]])
+                if code is None:
+                    skipped.append("%s > %s" % (s["owner"], s["name"]))
+            elif self.fix_fmt_all.get() and s["base"]:
+                code = format_escript(s["base"])
+            if code is not None:
+                out[s["id"]] = code
+        return out, skipped
+
+    def _result_text(self, fixed, skipped, dest):
+        before = after = 0
+        for sid, code in fixed.items():
+            s = self.model.scripts[sid]
+            if s["id"] in self._selected_fixes():
+                before += len(analyze_script(s["base"], s["browser"])); after += len(analyze_script(code, s["browser"]))
+        msg = "Saved: %s\n\n%d script(s) written." % (dest, len(fixed))
+        if before:
+            msg += "\nRule findings in fixed scripts: %d before, %d after." % (before, after)
+        if skipped:
+            msg += "\n\nSkipped (could not be fixed safely):\n  " + "\n  ".join(skipped)
+        return msg
+
+    def export_fixed_sif(self):
+        if not self.model:
+            return
+        fixed, skipped = self._build_fixed()
+        if not fixed:
+            messagebox.showinfo("Nothing to export", "Select at least one fix first."); return
+        base = os.path.splitext(os.path.basename(self.path))[0]
+        p = filedialog.asksaveasfilename(defaultextension=".sif", initialfile=base + "_fixed.sif",
+                                         filetypes=[("Siebel SIF", "*.sif"), ("XML", "*.xml")])
+        if not p:
+            return
+        if os.path.abspath(p) == os.path.abspath(self.path):
+            messagebox.showerror("Choose a new file", "Fixes are never written over the file you opened."); return
+        root_copy = copy.deepcopy(self.xml_root)
+        mapping = {id(a): b for a, b in zip(self.xml_root.iter(), root_copy.iter())}
+        for sid, code in fixed.items():
+            s = self.model.scripts[sid]
+            el = mapping[id(s["el"])]
+            if s["src"] == "attr":
+                el.set("SCRIPT", code)
+            else:
+                el.text = code
+        ET.ElementTree(root_copy).write(p, encoding="utf-8", xml_declaration=True)
+        self.status.set("Fixed SIF saved: %s" % p)
+        messagebox.showinfo("Fixed SIF saved", self._result_text(fixed, skipped, p) +
+                            "\n\nNote: XML comments (if any) are not preserved. Test before importing into a shared repository.")
+
+    def export_fixed_scripts(self):
+        if not self.model:
+            return
+        fixed, skipped = self._build_fixed()
+        if not fixed:
+            messagebox.showinfo("Nothing to export", "Select at least one fix first."); return
+        d = filedialog.askdirectory(title="Choose a folder for the fixed scripts")
+        if not d:
+            return
+        safe = lambda t: re.sub(r"[^\w.-]+", "_", t).strip("_") or "x"
+        for sid, code in fixed.items():
+            s = self.model.scripts[sid]
+            with open(os.path.join(d, "%s__%s__%d.js" % (safe(s["owner"]), safe(s["name"]), sid)), "w", encoding="utf-8") as fh:
+                fh.write(code + "\n")
+        self.status.set("Fixed scripts saved to %s" % d)
+        messagebox.showinfo("Fixed scripts saved", self._result_text(fixed, skipped, d))
 
     # ---- export ----
     def export(self):
@@ -956,6 +2267,7 @@ def main():
         return
     if tk is None:
         sys.exit("Tkinter is not available in this Python install.")
+    enable_dpi_awareness()      # must come before the Tk window is created
     root = tk.Tk()
     app = App(root)
     if "--raw" in sys.argv:

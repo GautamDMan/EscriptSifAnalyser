@@ -21,6 +21,7 @@ A desktop tool that opens a Siebel Archive (`.sif`) file, shows the object skele
 python sif_analyzer.py                # opens the UI
 python sif_analyzer.py my_file.sif    # opens the UI and loads the file
 python sif_analyzer.py my_file.sif --cli   # headless: prints findings to the console
+python sif_analyzer.py my_file.sif --raw   # start with code formatting turned off (also works with --cli)
 ```
 
 ## Building the executable
@@ -40,10 +41,103 @@ pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
 2. Browse the **Skeleton** on the left. Each node shows its issue count, colored by worst severity. Selecting a script node opens it in the Script tab.
 3. Use the tabs on the right:
    - **Summary**: totals by severity, top rules, most affected objects, largest scripts.
-   - **Findings**: sortable table. Filter by severity or free text. Select a row to read the suggestion; double-click to jump to the code.
-   - **Script**: eScript with line numbers; lines with findings are highlighted. Click a line to see its suggestions.
+   - **Findings**: sortable table. Filter by severity or free text. Select a row to read the full guidance (what was found, why it matters, how to fix it, a before/after example and whether an auto-fix exists); double-click to jump to the code. The split between the table and the guidance can be dragged.
+   - **Fixes**: automatic fixes with diff preview and export (see below).
+   - **Metrics**: complexity and maintainability for every function (see below).
+   - **Dependencies**: call graph and dependency explorer (see below).
+   - **Search**: global search across all scripts and object names/attributes (see below).
+   - **Script**: formatted eScript with syntax colouring and line numbers. Lines with findings are highlighted by severity (red = High, orange = Medium, blue = Low), with a matching coloured marker in the line-number gutter. An **issue list** below the code lets you jump to each problem line; clicking any line shows its suggestions.
    - **Details**: attributes and child counts of the selected skeleton node.
-4. Click **Export report...** to save the findings as HTML or CSV.
+4. Click **Export report...** to save the findings as HTML (includes the metrics and dependency tables) or CSV.
+5. Press `Ctrl+F` to jump to **Search**. Right-click any object in the skeleton for **Find usages in scripts** and **Show in Dependencies**.
+
+## Guidance and automatic fixes
+
+Every finding comes with guidance: **what was found**, **why it matters**, **how to fix it** and a **before/after eScript example**. The CSV and HTML reports include a "How to fix" column.
+
+The **Fixes** tab goes further and generates the corrected code for the changes that are safe to automate:
+
+| Fix | What it does |
+|-----|--------------|
+| Release objects in a finally block | Wraps the function body in `try { ... } finally { x = null; }` for every BusObject/BusComp/Service/PropertySet variable that is never released (reverse order). If a `finally` already exists the releases are added to it; a `try` without `finally` is left for a human. |
+| Add ClearToQuery before search specs | Inserts `bc.ClearToQuery();` before the first search/sort/view-mode/query call on that BusComp |
+| Move ActivateField before ExecuteQuery | Moves literal `ActivateField("...")` statements above the query |
+| Use ForwardOnly instead of ForwardBackward | Only when the function never calls `PreviousRecord`/`LastRecord` |
+| Remove debug trace calls | Removes `TheApplication().Trace(...)` statements |
+| Remove unused variables | Removes `var x;` or `var x = <literal>;` that is never used (initialisers with calls are never removed because they may have side effects) |
+
+How to use it:
+
+1. Open the **Fixes** tab. Each row is one fix for one script. Click a row to see its diff (removed lines red, added lines green).
+2. Untick (click the Apply column or press Space) anything you do not want.
+3. **Export fixed SIF...** writes a **new** SIF with the fixed scripts (the original file is never modified, and the app refuses to overwrite it). **Export fixed scripts...** writes one `.js` file per fixed script instead. A dialog reports rule findings before and after.
+4. Tick **Also write formatted code for scripts that have no fixes** if you want every script in the new SIF to be formatted.
+
+Safety rules the fixer follows:
+
+- It never edits a statement that is the body of a brace-less `if`/`for`/`while`/`else`, because removing or inserting a statement there would change what the condition controls.
+- After fixing, the code is re-formatted and checked for balanced braces/brackets/parentheses. If the check fails, the fix is skipped and listed as "could not be fixed safely".
+- Fixed scripts are written with `\n` line endings. XML comments (if the SIF has any) are not preserved in the exported SIF.
+- Fixes change code behaviour in small ways (for example objects are now released in `finally`). Always review the diff and test in a non-production repository before importing.
+
+Items that need a human decision (leading wildcards, queries in loops, hard-coded IDs or credentials, complexity, circular dependencies) are explained in the Findings tab but not auto-fixed.
+
+## Metrics tab (complexity and maintainability)
+
+One row per function, sortable by any column, filterable by text and grade. Double-click a row to open the function.
+
+| Metric | Meaning |
+|--------|---------|
+| LOC | Lines of code, excluding blank lines and comments |
+| CC | Cyclomatic complexity: 1 + `if`, `for`, `while`, `case`, `catch`, `&&`, `||`, `?` |
+| Nesting | Deepest block level inside the function |
+| Params | Number of parameters |
+| MI | Maintainability index 0-100, from Halstead volume, CC and LOC |
+| Grade | Worst of: MI (Poor < 10, Moderate < 20), CC (Poor > 25, Moderate > 15), nesting (Moderate > 4) |
+
+Poor and Moderate rows are shaded. Thresholds also raise findings: *Very high cyclomatic complexity* (CC > 25), *High cyclomatic complexity* (CC > 15), *Deep nesting* (> 4), *Too many parameters* (> 5) and *Low maintainability index* (MI < 10 with more than 30 lines). The Summary tab lists the most complex functions.
+
+## Dependencies tab (call graph and dependency view)
+
+The tool builds an object-level dependency graph from two sources:
+
+- **Scripts:** `GetService("X")` and `svc.InvokeMethod("M", ...)` (calls a Business Service), `GetBusObject("X")`, `GetBusComp("X")`, and workflows started through a `ProcessName` property.
+- **Configuration:** references such as an applet's `BUSINESS_COMPONENT`, a view's `BUSINESS_OBJECT`, a business object component's `BUSINESS_COMPONENT`, and link parent/child components.
+
+Use it like this:
+
+- The **left list** shows every object with how many objects it uses and how many use it. Filter by text or type, or tick **Unreferenced only** to find objects nothing uses (for example candidate dead Business Services). Grey rows are referenced but not defined in this SIF (external); red rows are in a circular dependency.
+- Select an object to see a **graph**: what uses it on the left, what it uses on the right. Click any box to move to that object. Dashed boxes are external.
+- The **Uses** and **Used by** lists show each reference with the script and line. Double-click a row to open the code. Calls between functions inside the same object (for example `Helper()` called from another function) appear in the Uses list as "calls function".
+- The header line shows **impact**: how many objects depend on this one, directly and transitively, so you can see what a change may affect.
+- **Circular service dependencies** (Service A calls B calls A) are detected and also raised as a finding.
+- **Find in scripts** jumps to Search for the selected object's name. **Export graph...** saves the whole graph as a CSV edge list, Graphviz DOT file or Mermaid diagram.
+
+## Search tab (global search)
+
+Search every script (as displayed, so line numbers match the Script tab) and/or object names and attributes.
+
+- Options: **Match case**, **Whole word**, **Regex**, **Skip comments**. Scope: Scripts, Names & attributes, or Both.
+- Press Enter or click Search. Results are sortable; double-click one to open the script at that line with the match highlighted, or to select the object in the skeleton.
+- Results are capped at 5,000; refine the search if you reach the cap.
+
+## Code formatting
+
+SIF files usually store eScript unformatted (inconsistent indentation, long lines, whole statements on one line). By default the app re-formats every script before showing it:
+
+- consistent 4-space indentation, one statement per line, `if / else / try / catch / finally / switch / case` layout, spacing around operators, blank lines preserved
+- comments are kept and laid out cleanly:
+  - `//` comments stay where they were: own-line comments stay on their own line, trailing comments stay at the end of the code line (two spaces before them), including after `{`, `else` and `case x:`
+  - `/* ... */` blocks keep their internal layout (JSDoc-style `*` lines are aligned, plain text blocks keep their relative indentation) and are re-indented to the surrounding code
+  - an unterminated `/*` is treated as a comment to the end of the script instead of being mangled
+- the **Format code** checkbox in the toolbar switches formatting on or off; the analysis re-runs automatically
+
+Important points:
+
+- **Line numbers in findings and exported reports refer to the formatted code**, so what you see in the Script tab matches what the report says. If you turn formatting off, line numbers refer to the original text.
+- The formatter is dependency-free and token based. After formatting, it verifies that the token stream is identical to the original; if not (for example, an unusual construct it cannot handle), it silently keeps the original text for that script and the Script tab header says "original (could not format)".
+- Formatting only changes whitespace. It never edits the SIF file itself.
+- Raw line breaks and tabs inside the `SCRIPT="..."` attribute are preserved when the SIF is loaded. (A plain XML parser would turn them into spaces, which makes everything after a `//` comment look like one giant comment.)
 
 ## Rules checked
 
@@ -85,11 +179,24 @@ pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
 |----------|------|
 | Low | `alert()` / `console.log()` left in code |
 
+### Metrics-based
+
+| Severity | Rule |
+|----------|------|
+| High | Very high cyclomatic complexity (CC > 25) |
+| Medium | High cyclomatic complexity (CC > 15), deep nesting (> 4), low maintainability index |
+| Low | Too many parameters (> 5) |
+
 ### Object level
 
 | Severity | Rule |
 |----------|------|
 | Medium | Heavily scripted object (more than 15 scripts): consider declarative alternatives such as calculated fields, user properties, run-time events or workflows |
+| Medium | Circular service dependency (Business Services that call each other in a cycle) |
+
+## Display / blurry text
+
+On Windows the app declares itself DPI-aware at start-up and scales its window, row heights and column widths to your display scaling (125%, 150% and so on), so text stays sharp. This takes effect when the app is started, so rebuild the exe after updating. If text is still blurry on a multi-monitor setup with different scaling, drag the window fully onto one monitor and restart the app.
 
 ## How it works
 
@@ -104,6 +211,9 @@ pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
 - The parser assumes the standard SIF layout with scripts in a `SCRIPT` attribute. If you see "0 scripts" for a file that has scripts, the export uses a different structure and the extraction logic (`script_of` in `sif_analyzer.py`) needs adjusting.
 - Very large SIFs are parsed in a background thread, but filling the skeleton tree can still take a while.
 - Drag and drop is not supported; use the Open button.
+- Auto-fixes rely on the formatter's layout (one statement per line). A script the formatter cannot process safely is shown as "could not format" and gets no auto-fixes.
+- The dependency graph is built from literal names in the code (`GetService("Name")`). Calls that use a variable or a concatenated name cannot be resolved. Only top-level repository objects (business components, services, applets, and so on) are tracked as graph nodes; function-level calls are only resolved inside the same object.
+- Dependencies reflect what is in the SIF. Objects that exist elsewhere in the repository appear as external (dashed).
 
 ## Adding or tuning rules
 
