@@ -71,13 +71,15 @@ How to use it:
 1. Open the **Fixes** tab. Each row is one fix for one script. Click a row to see its diff (removed lines red, added lines green).
 2. Untick (click the Apply column or press Space) anything you do not want.
 3. **Export fixed SIF...** writes a **new** SIF with the fixed scripts (the original file is never modified, and the app refuses to overwrite it). **Export fixed scripts...** writes one `.js` file per fixed script instead. A dialog reports rule findings before and after.
+
+   **How the SIF export stays import-safe:** the file is *not* re-serialised through an XML library (that rewrites the XML declaration, quoting, entities and empty-tag style, drops comments and DOCTYPE, and can make Siebel's stricter importer reject the file). Instead the original text is patched in place: only the `SCRIPT="..."` value of each fixed script is replaced, and every other byte (declaration, comments, DOCTYPE, line endings, attribute order and quoting, encoding and BOM) stays identical. The new value is escaped the way your own file escapes script values (for example `&#xA;` versus `&#10;` versus `&#13;&#10;` for line breaks, and whether `>` is written as `&gt;`). Before anything is saved, the patched file is re-parsed and compared element by element with the original; if anything other than the intended script values differs, nothing is written and an error explains why.
 4. Tick **Also write formatted code for scripts that have no fixes** if you want every script in the new SIF to be formatted.
 
 Safety rules the fixer follows:
 
 - It never edits a statement that is the body of a brace-less `if`/`for`/`while`/`else`, because removing or inserting a statement there would change what the condition controls.
 - After fixing, the code is re-formatted and checked for balanced braces/brackets/parentheses. If the check fails, the fix is skipped and listed as "could not be fixed safely".
-- Fixed scripts are written with `\n` line endings. XML comments (if the SIF has any) are not preserved in the exported SIF.
+- Script line breaks in the exported SIF follow the style your file already uses (see above). Scripts stored as element text rather than in a `SCRIPT` attribute are skipped and reported.
 - Fixes change code behaviour in small ways (for example objects are now released in `finally`). Always review the diff and test in a non-production repository before importing.
 
 Items that need a human decision (leading wildcards, queries in loops, hard-coded IDs or credentials, complexity, circular dependencies) are explained in the Findings tab but not auto-fixed.
