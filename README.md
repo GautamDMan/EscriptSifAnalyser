@@ -42,6 +42,7 @@ pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
 3. Use the tabs on the right:
    - **Summary**: totals by severity, top rules, most affected objects, largest scripts.
    - **Findings**: sortable table. Filter by severity or free text. Select a row to read the full guidance (what was found, why it matters, how to fix it, a before/after example and whether an auto-fix exists); double-click to jump to the code. The split between the table and the guidance can be dragged.
+   - **AI**: ask Claude, ChatGPT or Copilot about a script, and export an AI-ready bundle (see below).
    - **Fixes**: automatic fixes with diff preview and export (see below).
    - **Metrics**: complexity and maintainability for every function (see below).
    - **Dependencies**: call graph and dependency explorer (see below).
@@ -50,6 +51,51 @@ pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
    - **Details**: attributes and child counts of the selected skeleton node.
 4. Click **Export report...** to save the findings as HTML (includes the metrics and dependency tables) or CSV.
 5. Press `Ctrl+F` to jump to **Search**. Right-click any object in the skeleton for **Find usages in scripts** and **Show in Dependencies**.
+
+## AI-ready bundle
+
+**Export AI bundle...** (toolbar or AI tab) writes a folder, and optionally a `.zip`, that any AI tool can work with far better than a raw SIF:
+
+| File | Purpose |
+|------|---------|
+| `scripts/<project>/<Type>__<Object>/<Script>.js` | One clean, formatted file per script (line numbers match the findings) |
+| `manifest.json`, `scripts_index.csv` | Index of every script and object |
+| `chunks.jsonl` | One JSON record per function with text, object, line range, services used and findings. Feed this to a search/embedding (RAG) pipeline |
+| `findings/findings.json`, `.csv` | Findings with severity, rule, line, message and how to fix |
+| `metrics/functions.csv` | Lines of code, complexity, nesting, maintainability per function |
+| `graph/dependencies.json`, `.csv`, `.mmd` | Who uses whom, including circular services |
+| `objects/*.json` | Object definitions (attributes and child elements such as fields) |
+| `ALL_SCRIPTS_part*.md` | Every script in a few large Markdown files, for chat tools that accept only a few attachments |
+| `AI_INSTRUCTIONS.md`, `CLAUDE.md`, `AGENTS.md`, `.github/copilot-instructions.md` | The same instructions under the names Claude Code, ChatGPT/Codex agents and GitHub Copilot look for: Siebel eScript conventions, how to navigate the bundle, how to answer, and your team standards |
+
+Options: redact passwords/secrets/tokens (on by default), create a zip, include object definitions. Command line: `python sif_analyzer.py file.sif --bundle OUTPUT_DIR [--no-redact] [--no-zip]`.
+
+## AI tab (Claude, ChatGPT, Copilot)
+
+Pick a script (Skeleton, Findings, or **Ask AI about this script** in the Script tab or the skeleton's right-click menu), choose a task, and press **Build prompt**. The exact text that will be sent is shown and can be edited before sending.
+
+Tasks: **Explain** the script, **Review** it (the automated findings are included as leads so the AI can confirm or reject them), **Suggest a fix (rewrite)**, **Document** it, **Ask the repository** (a question answered from the best-matching scripts plus an object overview), or a **Custom instruction**.
+
+Context options: findings, metrics, dependencies, object fields, related service scripts, and **Redact credentials**. A **Team standards** box (saved) is added to the instructions so answers follow your conventions.
+
+Two ways to use each vendor:
+
+- **Call the API** from the tool. The first send to a provider in a session asks you to confirm what is being sent and where.
+- **Copy the prompt** and use the vendor's chat website (no key needed). Use **Open chat site**, paste, then paste the answer into the Response tab.
+
+| Provider | How it connects |
+|----------|-----------------|
+| Claude (Anthropic API) | Messages API at `https://api.anthropic.com` with an API key |
+| ChatGPT (OpenAI API) | Chat Completions at `https://api.openai.com/v1` with an API key |
+| Copilot (Azure OpenAI deployment) | Your Azure OpenAI/Foundry resource: base URL `https://NAME.openai.azure.com`, the **deployment name** as the model, an API version (default 2024-06-01), `api-key` header (a pasted `Bearer ...` token also works) |
+| Microsoft 365 Copilot (Graph API, beta) | The Microsoft 365 Copilot Chat API (`graph.microsoft.com/beta`). Needs a delegated Graph access token for a work or school account with the required permissions. Beta: may change and is not supported for production by Microsoft. It can use your organisation's data, so check your policy |
+| Custom (OpenAI-compatible) | A local model server or company gateway that speaks the OpenAI chat format |
+
+Model names change often: the model box is editable, so type the one your account has. Keys can be pasted for the session or read from environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `GRAPH_ACCESS_TOKEN`). **Keys are never written to disk**; only non-secret settings (provider, model, URL, standards) are saved to `~/.sif_analyzer_ai.json`.
+
+For GitHub Copilot and the consumer Copilot/ChatGPT/Claude websites there is no general API, so use **Copy the prompt**, or open the exported bundle in VS Code, where Copilot reads `.github/copilot-instructions.md`.
+
+**Checking AI-written code.** After a "Suggest a fix" answer, press **Validate code & preview fix**. The tool extracts the code block and checks it before it can go anywhere: balanced braces, every original function still present (event handler names must not change), not truncated, no placeholder text such as "...unchanged...", no ES6 syntax that eScript lacks. It shows rule findings and complexity before and after plus a diff. Only if there are no errors can you **Add to Fixes tab**, where it appears as "AI-suggested rewrite" next to the automatic fixes and is exported through the same import-safe SIF patcher. Nothing is written until you export, and AI output should always be reviewed and tested in a non-production repository: AI can invent Siebel methods that do not exist.
 
 ## Guidance and automatic fixes
 

@@ -7,6 +7,7 @@ static-analysis findings + optimization suggestions for the eScript inside.
 
 Run:        python sif_analyzer.py [file.sif]
 Headless:   python sif_analyzer.py file.sif --cli   (add --raw to skip code formatting)
+AI bundle: python sif_analyzer.py file.sif --bundle OUTPUT_DIR [--no-redact] [--no-zip]
 Build exe:  pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
 """
 import bisect
@@ -14,12 +15,21 @@ import codecs
 import csv
 import difflib
 import html
+import io
+import json
 import math
 import os
 import queue
 import re
+import socket
 import sys
 import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+import zipfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 
@@ -1129,7 +1139,7 @@ class Model:
     def __init__(self, root, fmt=True):
         self.root, self.fmt = root, fmt
         self.scripts, self.findings, self._objf = [], [], []
-        self.defined, self._cfg, self.metrics = set(), [], []
+        self.defined, self._cfg, self.metrics, self.top_el = set(), [], [], {}
         self.tag_counts = Counter(e.tag for e in root.iter())
         self.el_index = {id(e): i for i, e in enumerate(root.iter())}
         self.tree = self._node(root, None, "")
@@ -1147,6 +1157,7 @@ class Model:
             tkey = (top.tag, top.get("NAME", ""))
             if top is el:
                 self.defined.add(tkey)
+                self.top_el[tkey] = el
             for attr, (dtype, kind) in REF_ATTRS.items():
                 v = el.get(attr)
                 if v and (dtype, v) != tkey:
@@ -1441,6 +1452,511 @@ def summary_text(model, path):
 # --------------------------------------------------------------------------
 # Desktop UI
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+# AI integration: prompts, providers, validation of AI-written code
+# --------------------------------------------------------------------------
+AI_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".sif_analyzer_ai.json")
+
+
+def load_ai_config():
+    try:
+        with open(AI_CONFIG_PATH, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:  # noqa
+        return {}
+
+
+def save_ai_config(cfg):
+    """Settings only. API keys are never written to disk."""
+    try:
+        with open(AI_CONFIG_PATH, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+    except Exception:  # noqa
+        pass
+
+
+AI_PROVIDERS = {
+    "Claude (Anthropic API)": dict(
+        kind="anthropic", base="https://api.anthropic.com", extra="", env="ANTHROPIC_API_KEY",
+        models=["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"], site="https://claude.ai/new",
+        note="Key from the Claude Console. Model names change over time; type the one you want."),
+    "ChatGPT (OpenAI API)": dict(
+        kind="openai", base="https://api.openai.com/v1", extra="", env="OPENAI_API_KEY",
+        models=["gpt-5", "gpt-4.1", "gpt-4o"], site="https://chatgpt.com/",
+        note="Key from the OpenAI platform. Type the model name your account has."),
+    "Copilot (Azure OpenAI deployment)": dict(
+        kind="azure", base="", extra="2024-06-01", env="AZURE_OPENAI_API_KEY",
+        models=[], site="https://copilot.microsoft.com/",
+        note="Base URL = your resource endpoint (https://NAME.openai.azure.com). Model = your DEPLOYMENT name."),
+    "Microsoft 365 Copilot (Graph API, beta)": dict(
+        kind="m365", base="https://graph.microsoft.com/beta", extra="", env="GRAPH_ACCESS_TOKEN",
+        models=[], site="https://m365.cloud.microsoft/chat",
+        note="Beta API. Needs a delegated Microsoft Graph access token (work/school account) with Copilot permissions."),
+    "Custom (OpenAI-compatible: local / gateway)": dict(
+        kind="openai", base="http://localhost:11434/v1", extra="", env="", models=[], site="",
+        note="Any OpenAI-compatible server (for example a local model or a company gateway). Key optional."),
+}
+
+AI_SYSTEM = """You are an expert Siebel CRM developer (Siebel eScript, Siebel Tools, repository objects) acting as a careful code reviewer.
+
+Facts about the code you will see:
+- Server scripts are Siebel eScript, an ECMAScript 3 style language. Do not use let, const, arrow functions, template strings, classes or other ES5/ES6 features, and do not assume Array.forEach/map/filter exist.
+- Typical interfaces: TheApplication(), BusObject, BusComp, Service, PropertySet (GetBusObject, GetBusComp, GetService, NewPropertySet, SetSearchSpec, SetSearchExpr, ClearToQuery, ActivateField, ExecuteQuery, FirstRecord, NextRecord, GetFieldValue, SetFieldValue, WriteRecord, InvokeMethod, SetProperty, GetProperty, ...).
+- Event handlers (BusComp_PreWriteRecord, WebApplet_PreInvokeMethod, Service_PreInvokeMethod, ...) must keep their exact names and signatures and normally return ContinueOperation or CancelOperation.
+- Good practice: ActivateField before ExecuteQuery; ClearToQuery before setting search specs; ForwardOnly unless moving backward; no queries or object creation inside loops; release objects (set to null) in a finally block; handle errors with try/catch/finally; no hard-coded Row IDs or credentials.
+
+Rules for your answers:
+- Only use Siebel methods you are sure exist. If unsure, say so instead of inventing an API.
+- Base statements on the provided code and context. When the context is not enough, say exactly what is missing.
+- Reference code as [Object > Script, line N].
+- Be concise and concrete. Use Markdown."""
+
+AI_TASKS = {
+    "Explain this script": "Explain the target script for a developer who has not seen it before: its purpose, when it fires, the logic step by step, "
+                           "the objects and fields it touches, side effects and risks. Use short headings.",
+    "Review this script": "Review the target script. Treat the automated findings as leads: for each one say whether it is a real problem or a "
+                          "false positive and why. Then list any additional problems (correctness, performance, security, maintainability). "
+                          "Order everything by severity. Do not rewrite the whole script; use short snippets only where they clarify.",
+    "Suggest a fix (rewrite)": "Produce a corrected version of the target script. Fix the real problems from the automated findings and anything else "
+                               "clearly wrong, keep the behaviour, keep every function name and signature, and do not add features. "
+                               "First give a short bullet list of what you changed and why. Then give the COMPLETE corrected script, with nothing "
+                               "omitted and no placeholder comments, in a single ```javascript code block.",
+    "Document this script": "Write documentation for the target script in Markdown with these sections: Purpose, Trigger/event, Inputs, "
+                            "Logic summary, Objects and fields used, Dependencies, Error handling, Known issues, Suggested tests.",
+    "Ask the repository": "Answer the question using only the repository context below. Cite sources as [Object > Script, line N]. "
+                          "If the context is not sufficient, say what is missing.",
+    "Custom instruction": "Follow the instruction below using the context provided.",
+}
+AI_NEEDS_TARGET = {"Explain this script", "Review this script", "Suggest a fix (rewrite)", "Document this script"}
+
+_SECRET_RX = re.compile(r"""(?i)(\b(?:password|passwd|pwd|secret|api[_-]?key|token)\w*["']?\s*[=:]\s*)(["'])[^"'\n]+\2""")
+
+
+def redact_text(t):
+    """Replace string values assigned to password/secret/token-like names."""
+    return _SECRET_RX.sub(lambda m: m.group(1) + m.group(2) + "<REDACTED>" + m.group(2), t)
+
+
+def est_tokens(text):
+    return max(1, len(text) // 4)
+
+
+def script_findings(s, code):
+    """Findings computed on exactly `code`, so line numbers match what is shown/exported."""
+    out = [dict(sev=sev, rule=rule, line=line, func=func, tip=tip) for sev, rule, func, line, tip in analyze_script(code, s["browser"])]
+    for mt in compute_metrics(code):
+        for sev, rule, tip in Model._metric_findings(mt):
+            out.append(dict(sev=sev, rule=rule, line=mt["line"], func=mt["name"], tip=tip))
+    out.sort(key=lambda f: (SEV_ORDER[f["sev"]], f["line"]))
+    return out
+
+
+def _cap(text, n):
+    return text if len(text) <= n else text[:n] + "\n... [truncated]"
+
+
+def _dep_lines(model, key, limit=25):
+    out = []
+    if key and key in model.nodes:
+        for label, edges, side in (("Uses", model.out_e.get(key, ()), "dst"), ("Used by", model.in_e.get(key, ()), "src")):
+            kinds = {}
+            for e in edges:
+                if e[side] != key:
+                    kinds.setdefault(e[side], set()).add(e["kind"])
+            items = ["%s \"%s\" (%s)" % (short_type(k[0]), k[1], ", ".join(sorted(v))) for k, v in sorted(kinds.items(), key=lambda kv: kv[0][1])]
+            out.append("- %s: %s%s" % (label, "; ".join(items[:limit]) or "nothing", " ..." if len(items) > limit else ""))
+        calls = sorted({"%s() calls %s()" % (i["caller"], i["callee"]) for i in model.internal if i["owner"] == key})
+        if calls:
+            out.append("- Internal calls: " + "; ".join(calls[:limit]))
+    return out
+
+
+def build_context(model, sid, opts, budget=70000):
+    """Context text for one target script."""
+    s = model.scripts[sid]
+    code = s["base"] or s["raw"]
+    parts = ["## Target script",
+             "- Project: %s\n- Object: %s \"%s\"\n- Script: %s (%s script, %d lines)" % (
+                 s["project"], s["owner_type"], s["owner"], s["name"], "browser" if s["browser"] else "server", code.count("\n") + 1),
+             "```javascript\n%s\n```" % _cap(code, int(budget * 0.55))]
+    fl = script_findings(s, code) if (opts.get("findings") or opts.get("metrics")) else []
+    if opts.get("findings"):
+        lines = code.split("\n")
+        rows = ["- [%s] %s (line %d%s): %s" % (f["sev"], f["rule"], f["line"],
+                                              ", `%s`" % lines[f["line"] - 1].strip()[:120] if 1 <= f["line"] <= len(lines) else "", f["tip"]) for f in fl]
+        parts += ["## Automated findings (line numbers refer to the code above)", "\n".join(rows) or "None."]
+    if opts.get("metrics"):
+        parts += ["## Metrics", "\n".join("- %s: %d lines of code, cyclomatic complexity %d, nesting %d, maintainability index %.1f (%s)" % (
+            m["name"], m["loc"], m["cc"], m["nest"], m["mi"], m["grade"]) for m in compute_metrics(code))]
+    if opts.get("deps") and s["top"]:
+        parts += ["## Dependencies of this object (from the SIF)", "\n".join(_dep_lines(model, s["top"])) or "None found."]
+    if opts.get("fields") and s["top"] in model.top_el:
+        el = model.top_el[s["top"]]
+        attrs = ", ".join("%s=%s" % (k, v[:60]) for k, v in el.attrib.items() if k != "SCRIPT")
+        names = [c.get("NAME", "") for c in el if c.tag == "FIELD" or c.tag.endswith("_FIELD")]
+        parts += ["## Object definition", "- Attributes: " + (attrs or "-"),
+                  "- Fields (%d): %s" % (len(names), ", ".join(names[:150]) + (" ..." if len(names) > 150 else ""))]
+    if opts.get("related") and s["top"]:
+        shown = 0
+        for dst in sorted(model.callees(s["top"])):
+            if dst[0] != "BUSINESS_SERVICE" or shown >= 4:
+                continue
+            for o in model.scripts:
+                if o["top"] == dst and not o["browser"]:
+                    parts += ["## Related service script: %s > %s" % (o["owner"], o["name"]), "```javascript\n%s\n```" % _cap(o["base"] or o["raw"], 5000)]
+                    shown += 1
+    return _cap("\n\n".join(parts), budget)
+
+
+_STOP = set("the and for with that this what where when which how does did can you are was were from have has into about "
+            "script scripts code function functions object objects used use using find show tell give list all any not".split())
+
+
+def retrieve_context(model, question, k=6, budget=60000):
+    """Keyword retrieval for 'Ask the repository': the best-matching scripts plus an overview."""
+    toks = [t for t in dict.fromkeys(x.lower() for x in re.findall(r"[A-Za-z_][A-Za-z0-9_$]{2,}", question)) if t not in _STOP]
+    scored = []
+    for s in model.scripts:
+        code = s["base"] or s["raw"]
+        low, name = code.lower(), ("%s %s" % (s["owner"], s["name"])).lower()
+        sc = sum(low.count(t) for t in toks) + 8 * sum(1 for t in toks if t in name)
+        if sc:
+            scored.append((sc, s["id"]))
+    scored.sort(reverse=True)
+    by_type = {}
+    for (t, n) in sorted(model.defined):
+        by_type.setdefault(t, []).append(n)
+    over = ["- %s: %d (%s%s)" % (short_type(t), len(v), ", ".join(v[:12]), " ..." if len(v) > 12 else "") for t, v in sorted(by_type.items())]
+    parts = ["## Repository overview", "\n".join(over) or "(no top-level objects)"]
+    if not scored:
+        parts.append("No script matched the keywords in the question.")
+    seen = set()
+    for _sc, sid in scored[:k]:
+        s = model.scripts[sid]
+        parts += ["## Script: %s \"%s\" > %s (%s)" % (s["owner_type"], s["owner"], s["name"], s["project"]),
+                  "```javascript\n%s\n```" % _cap(s["base"] or s["raw"], 9000)]
+        if s["top"] and s["top"] not in seen:
+            seen.add(s["top"])
+            d = _dep_lines(model, s["top"], 12)
+            if d:
+                parts += ["Dependencies of %s:" % s["owner"], "\n".join(d)]
+    return _cap("\n\n".join(parts), budget)
+
+
+def build_prompt(model, task, sid, instruction, opts, standards=""):
+    """Returns (system, user)."""
+    system = AI_SYSTEM + ("\n\nTeam standards (follow these):\n" + standards.strip() if standards.strip() else "")
+    instruction = (instruction or "").strip()
+    if task in AI_NEEDS_TARGET:
+        if sid is None:
+            raise ValueError("Select a script first (Skeleton, Findings or Script tab, then 'Use current script').")
+        ctx = build_context(model, sid, opts)
+        user = AI_TASKS[task] + (("\n\nAdditional instruction: " + instruction) if instruction else "") + "\n\n" + ctx
+    else:
+        if not instruction:
+            raise ValueError("Type a question or instruction first.")
+        ctx = build_context(model, sid, opts) if (task == "Custom instruction" and sid is not None) else retrieve_context(model, instruction)
+        user = AI_TASKS[task] + "\n\nQuestion / instruction: " + instruction + "\n\n" + ctx
+    if opts.get("redact"):
+        system, user = redact_text(system), redact_text(user)
+    return system, user
+
+
+def extract_code_block(text):
+    """The longest fenced code block in an AI answer (the full rewrite), or None."""
+    blocks = [m.group(2) for m in re.finditer(r"```[ \t]*([\w+#-]*)[ \t]*\r?\n(.*?)```", text, re.S)]
+    if blocks:
+        return max(blocks, key=len).strip("\n")
+    t = text.strip()
+    return t if re.match(r"^(?:function\b|var\b|//|/\*)", t) else None
+
+
+def validate_ai_code(base, new, browser=False):
+    """Sanity-check AI-written script text against the original before it can be queued for export."""
+    res = {"ok": True, "errors": [], "warnings": [], "code": "", "before": 0, "after": 0, "cc_before": 0, "cc_after": 0}
+    new = new.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    if not new.strip():
+        res["ok"] = False; res["errors"].append("The code block is empty."); return res
+    try:
+        out = format_escript(new)
+    except Exception as ex:  # noqa
+        res["ok"] = False; res["errors"].append("Could not process the code: %s" % ex); return res
+    nc, mk = scan(out)
+    if mk.count("{") != mk.count("}") or mk.count("(") != mk.count(")") or mk.count("[") != mk.count("]"):
+        res["errors"].append("Unbalanced braces/brackets/parentheses: the code looks incomplete or truncated.")
+    old_f = {f[0] for f in find_functions(scan(base)[1])}
+    new_f = {f[0] for f in find_functions(mk)}
+    if old_f - new_f:
+        res["errors"].append("Missing function(s) present in the original: %s" % ", ".join(sorted(old_f - new_f)))
+    if new_f - old_f:
+        res["warnings"].append("New function(s) added: %s" % ", ".join(sorted(new_f - old_f)))
+    if len(base) > 300 and len(out) < 0.4 * len(base):
+        res["warnings"].append("The new code is much shorter than the original: it may omit parts.")
+    short = len(base) > 300 and len(out) < 0.4 * len(base)
+    if re.search(r"(?i)(rest of (the )?(code|function|script)|unchanged|same as (before|above)|\.\.\.\s*\)|//\s*\.\.\.|/\*\s*\.\.\.)", new):
+        if short:
+            res["errors"].append("The code is much shorter than the original and contains placeholder text: the AI left code out. Ask it for the COMPLETE script.")
+        else:
+            res["warnings"].append("Contains placeholder-style text (for example '...' or 'unchanged'): the AI may have left code out.")
+    if not browser and (re.search(r"\b(let|const)\s+\w+", mk) or "=>" in mk or "`" in new):
+        res["warnings"].append("Uses ES6 syntax (let/const, arrow functions or template strings) that eScript does not support.")
+    res["before"], res["after"] = len(analyze_script(base, browser)), len(analyze_script(out, browser))
+    res["cc_before"] = max((m["cc"] for m in compute_metrics(base)), default=0)
+    res["cc_after"] = max((m["cc"] for m in compute_metrics(out)), default=0)
+    if res["after"] > res["before"]:
+        res["warnings"].append("The new code triggers more rule findings (%d) than the original (%d)." % (res["after"], res["before"]))
+    res["ok"] = not res["errors"]
+    res["code"] = out
+    return res
+
+
+# ---- provider calls (standard library only) ----
+class AIError(Exception):
+    pass
+
+
+def _err_text(body):
+    try:
+        j = json.loads(body)
+        e = j.get("error", j)
+        if isinstance(e, dict):
+            return str(e.get("message") or e)
+        return str(e)
+    except Exception:  # noqa
+        return body[:400]
+
+
+def _post_json(url, headers, body, timeout):
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers=dict({"Content-Type": "application/json", "Accept": "application/json"}, **headers))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise AIError("HTTP %d from %s: %s" % (e.code, urllib.parse.urlsplit(url).netloc, _err_text(e.read().decode("utf-8", "replace"))))
+    except urllib.error.URLError as e:
+        raise AIError("Could not reach %s: %s" % (urllib.parse.urlsplit(url).netloc or url, e.reason))
+    except (socket.timeout, TimeoutError):
+        raise AIError("The request timed out after %d seconds." % timeout)
+    except ValueError as e:
+        raise AIError("The server did not return valid JSON: %s" % e)
+
+
+def ai_call(kind, base, key, model, system, user, max_tokens=8000, extra="", timeout=300):
+    """Returns (text, note). Raises AIError."""
+    base = (base or "").rstrip("/")
+    if not base:
+        raise AIError("Set the endpoint / base URL first.")
+    if kind == "anthropic":
+        r = _post_json(base + "/v1/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"},
+                       {"model": model, "max_tokens": int(max_tokens), "system": system,
+                        "messages": [{"role": "user", "content": user}]}, timeout)
+        text = "".join(b.get("text", "") for b in r.get("content", []) if b.get("type") == "text")
+        u = r.get("usage", {})
+        note = "tokens in/out: %s/%s" % (u.get("input_tokens", "?"), u.get("output_tokens", "?"))
+        if r.get("stop_reason") == "max_tokens":
+            note += "  (answer was cut off: raise 'Max output tokens')"
+        return text, note
+    msgs = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    if kind in ("openai", "azure"):
+        if kind == "azure":
+            url = "%s/openai/deployments/%s/chat/completions?api-version=%s" % (base, urllib.parse.quote(model, safe=""), extra or "2024-06-01")
+            hdr = {"Authorization": key} if key.lower().startswith("bearer ") else {"api-key": key}
+            body = {"messages": msgs}
+        else:
+            url, hdr = base + "/chat/completions", ({"Authorization": "Bearer " + key} if key else {})
+            body = {"model": model, "messages": msgs}
+        r = _post_json(url, hdr, body, timeout)
+        try:
+            ch = r["choices"][0]
+            text = ch["message"]["content"] or ""
+        except (KeyError, IndexError, TypeError):
+            raise AIError("Unexpected response format: %s" % json.dumps(r)[:300])
+        u = r.get("usage", {})
+        note = "tokens in/out: %s/%s" % (u.get("prompt_tokens", "?"), u.get("completion_tokens", "?"))
+        if ch.get("finish_reason") == "length":
+            note += "  (answer was cut off)"
+        return text, note
+    if kind == "m365":
+        hdr = {"Authorization": "Bearer " + key}
+        conv = _post_json(base + "/copilot/conversations", hdr, {}, timeout)
+        cid = conv.get("id")
+        if not cid:
+            raise AIError("Could not create a Copilot conversation: %s" % json.dumps(conv)[:300])
+        prompt = "INSTRUCTIONS:\n%s\n\nTASK:\n%s" % (system, user)
+        r = _post_json("%s/copilot/conversations/%s/chat" % (base, cid), hdr,
+                       {"message": {"text": prompt}, "locationHint": {"timeZone": "UTC"}}, timeout)
+        msgs_in = r.get("messages", [])
+        for m in reversed(msgs_in):
+            if "Response" in str(m.get("@odata.type", "")) and m.get("text"):
+                return m["text"], "Microsoft 365 Copilot (beta)"
+        for m in reversed(msgs_in):
+            if m.get("text") and m.get("text") != prompt:
+                return m["text"], "Microsoft 365 Copilot (beta)"
+        raise AIError("No answer text found in the response: %s" % json.dumps(r)[:300])
+    raise AIError("Unknown provider type: %s" % kind)
+
+
+# --------------------------------------------------------------------------
+# AI-ready bundle export
+# --------------------------------------------------------------------------
+def _safe(t, n=60):
+    return re.sub(r"[^\w.-]+", "_", t or "").strip("_")[:n] or "x"
+
+
+BUNDLE_INSTRUCTIONS = """# Working with this Siebel repository export
+
+This folder was generated by SIF Analyzer from `{src}`. It contains the eScript of every object in a clean, formatted form plus the analysis around it, so you can answer questions and propose changes without reading raw XML.
+
+## Layout
+- `scripts/<project>/<ObjectType>__<Object>/<Script>.js` - one file per script, formatted, line numbers match `findings/`.
+- `manifest.json` - every script and object with project, type, kind (server/browser), file, size and counts.
+- `scripts_index.csv` - the same index as a table.
+- `chunks.jsonl` - one JSON record per function (text, object, line range, services called, findings). Best input for search/embeddings.
+- `findings/findings.json|csv` - automated findings with severity, rule, line, message and how to fix.
+- `metrics/functions.csv` - lines of code, cyclomatic complexity, nesting, maintainability index per function.
+- `graph/dependencies.csv|json|mmd` - which object uses which (services, business objects, components, applets, workflows).
+- `objects/*.json` - object definitions (attributes and child elements such as fields).
+- `ALL_SCRIPTS_part*.md` - every script in a few large Markdown files, for tools that accept only a few attachments.
+
+## Siebel conventions you must respect
+- Server scripts are Siebel eScript (ECMAScript 3 style). No let/const, arrow functions, template strings or classes.
+- Keep event handler names and signatures exactly; return ContinueOperation / CancelOperation as the original does.
+- Use only Siebel methods you are sure exist. If unsure, say so.
+- Good practice: ActivateField before ExecuteQuery; ClearToQuery before search specs; ForwardOnly unless moving backward; no queries or object creation inside loops; release objects (set to null) in a finally block; try/catch/finally for error handling; no hard-coded Row IDs or credentials.
+
+## How to answer
+- Cite code as [Object > Script, line N].
+- When proposing a change, return the COMPLETE corrected script in one code block, never a fragment, and list what changed and why.
+- Prefer the existing findings and dependency graph over guessing; say what is missing when the data is not enough.
+- Never invent object names, fields or methods that are not in the export.
+{standards}"""
+
+
+def build_bundle(model, xml_root, src_name, out_dir, redact=True, make_zip=True, with_objects=True, standards=""):
+    red = redact_text if redact else (lambda t: t)
+    written = []
+
+    def put(rel, text):
+        path = os.path.join(out_dir, *rel.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(red(text))
+        written.append(rel)
+
+    os.makedirs(out_dir, exist_ok=True)
+    used, man_scripts, chunks, sections, all_findings, metric_rows = set(), [], [], [], [], []
+    for s in model.scripts:
+        code = red((s["base"] or s["raw"]).replace("\r\n", "\n").replace("\r", "\n"))
+        rel = "scripts/%s/%s__%s/%s.js" % (_safe(s["project"] or "project"), _safe(s["owner_type"] or "object"), _safe(s["owner"]), _safe(s["name"]))
+        if rel in used:
+            rel = rel[:-3] + "__%d.js" % s["id"]
+        used.add(rel)
+        put(rel, code + "\n")
+        fl, mts = script_findings(s, code), compute_metrics(code)
+        calls = sorted("%s: %s" % (short_type(k[0]), k[1]) for k in model.callees(s["top"])) if s["top"] else []
+        lines = code.split("\n")
+        man_scripts.append(dict(id=s["id"], file=rel, project=s["project"], object_type=s["owner_type"], object=s["owner"], script=s["name"],
+                                kind="browser" if s["browser"] else "server", lines=len(lines), findings=len(fl),
+                                max_cc=max((m["cc"] for m in mts), default=0)))
+        for f in fl:
+            all_findings.append(dict(file=rel, project=s["project"], object_type=s["owner_type"], object=s["owner"], script=s["name"],
+                                     function=f["func"], line=f["line"], severity=f["sev"], rule=f["rule"], message=f["tip"],
+                                     how_to_fix=RULE_HELP.get(f["rule"], {}).get("fix", "")))
+        _nc, mk = scan(code)
+        funcs = find_functions(mk) or [("(script)", 0, 0, len(mk) - 1)]
+        for mt in mts:
+            metric_rows.append([s["project"], s["owner_type"], s["owner"], s["name"], mt["name"], mt["line"], mt["loc"], mt["cc"], mt["nest"],
+                                mt["params"], mt["mi"], mt["grade"]])
+        for name, st, _b, en in funcs:
+            a, b = _nc.count("\n", 0, st) + 1, _nc.count("\n", 0, en) + 1
+            chunks.append(dict(id="%d:%s" % (s["id"], name), file=rel, project=s["project"], object_type=s["owner_type"], object=s["owner"],
+                               script=s["name"], kind="browser" if s["browser"] else "server", function=name, start_line=a, end_line=b,
+                               uses=calls, findings=[dict(rule=f["rule"], severity=f["sev"], line=f["line"]) for f in fl if a <= f["line"] <= b],
+                               text="\n".join(lines[a - 1:b])))
+        sections.append("## %s / %s \"%s\" / %s  (%s, %d lines)\nFile: `%s`\n\n```javascript\n%s\n```\n" % (
+            s["project"], s["owner_type"], s["owner"], s["name"], "browser" if s["browser"] else "server", len(lines), rel, code))
+
+    # object definitions
+    objects = []
+    for key, el in sorted(model.top_el.items()):
+        kids = {}
+        for c in el:
+            if c.tag.endswith("SCRIPT"):
+                kids.setdefault(c.tag, []).append({"NAME": c.get("NAME", ""), "script_lines": (c.get("SCRIPT") or "").count("\n") + 1})
+            else:
+                kids.setdefault(c.tag, []).append({k: v for k, v in c.attrib.items() if k != "SCRIPT"})
+        d = {"type": key[0], "name": key[1], "attributes": {k: v for k, v in el.attrib.items() if k != "SCRIPT"},
+             "children": {t: v[:400] for t, v in kids.items()}, "children_counts": {t: len(v) for t, v in kids.items()}}
+        objects.append(dict(type=key[0], name=key[1], children=d["children_counts"]))
+        if with_objects:
+            put("objects/%s__%s.json" % (_safe(key[0]), _safe(key[1])), json.dumps(d, indent=1, ensure_ascii=False))
+
+    put("manifest.json", json.dumps(dict(
+        source_file=src_name, generated_by="SIF Analyzer", scripts=man_scripts, objects=objects,
+        counts=dict(scripts=len(man_scripts), objects=len(objects), findings=len(all_findings), edges=len(model.edges))), indent=1, ensure_ascii=False))
+    put("scripts_index.csv", "id,file,project,object_type,object,script,kind,lines,findings,max_cc\n" + "".join(
+        '%d,"%s","%s","%s","%s","%s",%s,%d,%d,%d\n' % (m["id"], m["file"], m["project"].replace('"', "'"), m["object_type"], m["object"].replace('"', "'"),
+                                                      m["script"].replace('"', "'"), m["kind"], m["lines"], m["findings"], m["max_cc"]) for m in man_scripts))
+    put("chunks.jsonl", "".join(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks))
+    put("findings/findings.json", json.dumps(all_findings, indent=1, ensure_ascii=False))
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(["file", "project", "object_type", "object", "script", "function", "line", "severity", "rule", "message", "how_to_fix"])
+    for f in all_findings:
+        w.writerow([f[k] for k in ("file", "project", "object_type", "object", "script", "function", "line", "severity", "rule", "message", "how_to_fix")])
+    put("findings/findings.csv", buf.getvalue())
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(["project", "object_type", "object", "script", "function", "line", "loc", "cyclomatic_complexity", "nesting", "params", "maintainability_index", "grade"])
+    w.writerows(metric_rows)
+    put("metrics/functions.csv", buf.getvalue())
+
+    # dependency graph
+    nodes = [dict(type=k[0], name=k[1], defined=n["defined"], uses=sorted("%s: %s" % (x[0], x[1]) for x in model.callees(k)),
+                  used_by=sorted("%s: %s" % (x[0], x[1]) for x in model.callers(k))) for k, n in sorted(model.nodes.items())]
+    edges = [dict(src_type=e["src"][0], src=e["src"][1], dst_type=e["dst"][0], dst=e["dst"][1], kind=e["kind"], line=e["line"], detail=e["detail"],
+                  script=model.scripts[e["script"]]["name"] if e["script"] is not None else "") for e in model.edges]
+    put("graph/dependencies.json", json.dumps(dict(nodes=nodes, edges=edges, circular_services=[[k[1] for k in c] for c in model.cycles]), indent=1, ensure_ascii=False))
+    if model.edges:
+        write_graph(model, os.path.join(out_dir, "graph", "dependencies.csv"))
+        write_graph(model, os.path.join(out_dir, "graph", "dependencies.mmd"))
+        written += ["graph/dependencies.csv", "graph/dependencies.mmd"]
+
+    # all scripts in a few Markdown files
+    part, size, n = [], 0, 1
+    for sec in sections + [None]:
+        if sec is None or (size + len(sec) > 300000 and part):
+            put("ALL_SCRIPTS_part%d.md" % n, "# Scripts (part %d)\n\n" % n + "\n".join(part))
+            part, size, n = [], 0, n + 1
+        if sec is not None:
+            part.append(sec); size += len(sec)
+
+    instr = BUNDLE_INSTRUCTIONS.format(src=src_name, standards=("\n## Team standards\n" + standards.strip() + "\n") if standards.strip() else "")
+    for rel in ("AI_INSTRUCTIONS.md", "CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md"):
+        put(rel, instr)
+    sev = Counter(f["severity"] for f in all_findings)
+    put("README.md", "# AI-ready export of %s\n\n- Scripts: %d\n- Objects: %d\n- Findings: %d (High %d, Medium %d, Low %d)\n- Dependencies: %d\n- Credentials redacted: %s\n\n"
+        "## How to use it\n"
+        "- **Claude Code / Claude.ai:** open or attach this folder (or the .zip). `CLAUDE.md` is read automatically by Claude Code.\n"
+        "- **ChatGPT / Codex:** attach `ALL_SCRIPTS_part*.md`, `findings/findings.csv` and `graph/dependencies.csv`, or point an agent at this folder (it reads `AGENTS.md`).\n"
+        "- **Microsoft Copilot / GitHub Copilot:** open this folder in VS Code (Copilot reads `.github/copilot-instructions.md`), or attach the same files in Copilot chat.\n"
+        "- **Your own RAG pipeline:** index `chunks.jsonl` (one record per function, with metadata).\n\n"
+        "See `AI_INSTRUCTIONS.md` for the layout and the rules the AI should follow. Review any AI-written change before importing it, and test in a non-production repository.\n" % (
+            src_name, len(man_scripts), len(objects), len(all_findings), sev["HIGH"], sev["MEDIUM"], sev["LOW"], len(model.edges), "yes" if redact else "no"))
+
+    zip_path = None
+    if make_zip:
+        zip_path = out_dir.rstrip("/\\") + ".zip"
+        base = os.path.basename(out_dir.rstrip("/\\"))
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+            for root_dir, _dirs, files in os.walk(out_dir):
+                for fn in files:
+                    full = os.path.join(root_dir, fn)
+                    z.write(full, os.path.join(base, os.path.relpath(full, out_dir)))
+    return {"dir": out_dir, "zip": zip_path, "files": len(written), "scripts": len(man_scripts), "findings": len(all_findings)}
+
+
 def enable_dpi_awareness():
     """Tell Windows this app handles high-DPI itself; otherwise it is bitmap-scaled and looks blurry."""
     if sys.platform != "win32":
@@ -1462,6 +1978,8 @@ class App:
         root.tk.call("tk", "scaling", root.winfo_fpixels("1i") / 72.0)
         self.node_of, self.cur_lines, self.cur_script = {}, {}, None
         self.xml_root, self.cur_findings = None, []
+        self.fix_rows, self.ai_fixes, self.fix_state, self.ai_sid = [], {}, {}, None
+        self.ai_cfg, self._ai_confirmed = load_ai_config(), set()
         self.iid_of, self.dep_cur, self.search_rx, self.srows, self.dep_keys, self.dep_iid, self._cw = {}, None, None, {}, {}, {}, 0
         self.fmt_var = tk.BooleanVar(value=True)
         root.title("Siebel SIF Analyzer")
@@ -1480,6 +1998,7 @@ class App:
         self._toolbar(); self._body(); self._statusbar()
         root.bind("<Control-o>", lambda e: self.open_file())
         root.bind("<Control-f>", self.focus_search)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def px(self, n):
         return int(n * self.sc)
@@ -1489,6 +2008,7 @@ class App:
         bar = ttk.Frame(self.root, padding=6); bar.pack(fill="x")
         ttk.Button(bar, text="Open SIF file...", command=self.open_file).pack(side="left")
         ttk.Button(bar, text="Export report...", command=self.export).pack(side="left", padx=6)
+        ttk.Button(bar, text="Export AI bundle...", command=self.export_bundle).pack(side="left")
         self.file_lbl = ttk.Label(bar, text="No file loaded", foreground="#555")
         self.file_lbl.pack(side="left", padx=10)
         ttk.Checkbutton(bar, text="Format code", variable=self.fmt_var, command=self.reanalyze).pack(side="left", padx=8)
@@ -1514,10 +2034,10 @@ class App:
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
 
         self.nb = ttk.Notebook(pw); pw.add(self.nb, weight=3)
-        (self.tab_sum, self.tab_find, self.tab_fix, self.tab_met, self.tab_dep, self.tab_srch, self.tab_script, self.tab_det) = (
-            ttk.Frame(self.nb) for _ in range(8))
+        (self.tab_sum, self.tab_find, self.tab_fix, self.tab_met, self.tab_dep, self.tab_srch, self.tab_ai, self.tab_script, self.tab_det) = (
+            ttk.Frame(self.nb) for _ in range(9))
         for t, n in ((self.tab_sum, "Summary"), (self.tab_find, "Findings"), (self.tab_met, "Metrics"),
-                     (self.tab_dep, "Dependencies"), (self.tab_srch, "Search"), (self.tab_fix, "Fixes"), (self.tab_script, "Script"), (self.tab_det, "Details")):
+                     (self.tab_dep, "Dependencies"), (self.tab_srch, "Search"), (self.tab_fix, "Fixes"), (self.tab_ai, "AI"), (self.tab_script, "Script"), (self.tab_det, "Details")):
             self.nb.add(t, text=n)
 
         self.sum_text = self._text(self.tab_sum, font=("Consolas", 10))
@@ -1541,8 +2061,10 @@ class App:
         self.ftree.bind("<Double-1>", self.on_finding_open)
 
         # script viewer
-        self.script_hdr = ttk.Label(self.tab_script, text="Select a script in the skeleton or double-click a finding.", padding=4)
-        self.script_hdr.pack(fill="x")
+        hdr = ttk.Frame(self.tab_script); hdr.pack(fill="x")
+        ttk.Button(hdr, text="Ask AI about this script", command=self.ai_from_script).pack(side="right", padx=4, pady=2)
+        self.script_hdr = ttk.Label(hdr, text="Select a script in the skeleton or double-click a finding.", padding=4)
+        self.script_hdr.pack(side="left", fill="x", expand=True)
         self.line_info = ttk.Label(self.tab_script, text="", wraplength=self.px(1000), padding=4, foreground="#7c2d12")
         self.line_info.pack(side="bottom", fill="x")
         iss = ttk.Frame(self.tab_script); iss.pack(side="bottom", fill="x")
@@ -1572,7 +2094,7 @@ class App:
         self.stext.tag_configure("match", background="#4f46e5", foreground="#ffffff")   # above focus so matches stay visible
         self.stext.bind("<ButtonRelease-1>", self.on_script_click)
         self.gutter.bind("<MouseWheel>", lambda e: (self.stext.yview_scroll(-1 * (e.delta // 120), "units"), "break")[1])
-        self._metrics_tab(); self._deps_tab(); self._search_tab(); self._fixes_tab(); self._tree_menu()
+        self._metrics_tab(); self._deps_tab(); self._search_tab(); self._fixes_tab(); self._ai_tab(); self._tree_menu()
 
     def _text(self, parent, side="top", expand=True, **kw):
         kw.setdefault("wrap", "none")
@@ -1656,6 +2178,9 @@ class App:
                 self.nb.select(tab)
         else:
             self.cur_script = None
+            self.ai_fixes.clear(); self.fix_state.clear(); self.ai_sid = None
+            self.ai_target.config(text="Target: none selected")
+            self.refresh_fixes()
             self.nb.select(self.tab_sum)
         c = Counter(f["sev"] for f in self.model.findings)
         self.status.set("%d scripts | %d findings (High %d, Medium %d, Low %d) | %s" % (
@@ -2200,6 +2725,7 @@ class App:
         self.ctx = tk.Menu(self.root, tearoff=0)
         self.ctx.add_command(label="Find usages in scripts", command=self.ctx_find)
         self.ctx.add_command(label="Show in Dependencies", command=self.ctx_deps)
+        self.ctx.add_command(label="Ask AI about this script", command=self.ctx_ai)
         self.ctx_node = None
         self.tree.bind("<Button-3>", self.on_tree_menu)
 
@@ -2266,16 +2792,18 @@ class App:
         self.fxtree.delete(*self.fxtree.get_children()); self.fix_on = {}
         self._set(self.diff, "")
         if not self.model:
+            self.fix_rows = []
             return
-        self.fix_rows = self.model.fix_rows
+        self.fix_rows = list(self.model.fix_rows) + [(sid, "ai", "AI-suggested rewrite (replaces the whole script)", 1) for sid in sorted(self.ai_fixes)]
         for i, (sid, key, label, n) in enumerate(self.fix_rows):
             s = self.model.scripts[sid]
-            self.fix_on[str(i)] = True
-            self.fxtree.insert("", "end", iid=str(i), values=("[x]", s["owner"], s["name"], label, n))
+            on = self.fix_state.get((sid, key), key != "ai")
+            self.fix_on[str(i)] = on
+            self.fxtree.insert("", "end", iid=str(i), values=("[x]" if on else "[ ]", s["owner"], s["name"], label, n))
         self._fix_summary()
 
     def _fix_summary(self):
-        rows = self.model.fix_rows if self.model else []
+        rows = self.fix_rows
         sel = sum(1 for v in self.fix_on.values() if v)
         scripts = len({r[0] for r in rows})
         self.fix_info.config(text="%d fixes available in %d scripts | %d selected" % (len(rows), scripts, sel) if rows
@@ -2285,12 +2813,16 @@ class App:
         if iid in self.fix_on:
             self.fix_on[iid] = not self.fix_on[iid]
             self.fxtree.set(iid, "on", "[x]" if self.fix_on[iid] else "[ ]")
+            sid, key = self.fix_rows[int(iid)][:2]
+            self.fix_state[(sid, key)] = self.fix_on[iid]
             self._fix_summary()
 
     def fix_select(self, flag):
         for iid in self.fix_on:
             self.fix_on[iid] = flag
             self.fxtree.set(iid, "on", "[x]" if flag else "[ ]")
+            sid, key = self.fix_rows[int(iid)][:2]
+            self.fix_state[(sid, key)] = flag
         self._fix_summary()
 
     def on_fix_click(self, e):
@@ -2303,14 +2835,14 @@ class App:
             return
         sid, key, label, n = self.fix_rows[int(sel[0])]
         s = self.model.scripts[sid]
-        fixed = apply_fixes(s["base"], {key})
+        fixed = self.ai_fixes[sid] if key == "ai" else apply_fixes(s["base"], {key})
         d = self.diff
         d.configure(state="normal"); d.delete("1.0", "end")
         if fixed is None:
             d.insert("end", "This fix could not be applied safely to this script.")
         else:
             d.insert("end", "%s > %s : %s\n\n" % (s["owner"], s["name"], label), "hdr")
-            for line in make_diff(s["base"], fixed).split("\n"):
+            for line in make_diff(s["base"] or s["raw"], fixed).split("\n"):
                 tag = "add" if line.startswith("+") and not line.startswith("+++") else \
                       "del" if line.startswith("-") and not line.startswith("---") else \
                       "hdr" if line.startswith(("@@", "+++", "---")) else ""
@@ -2332,7 +2864,13 @@ class App:
         for s in self.model.scripts:
             code = None
             if s["id"] in plan:
-                code = apply_fixes(s["base"], plan[s["id"]])
+                keys = plan[s["id"]]
+                if "ai" in keys:
+                    code = self.ai_fixes[s["id"]]
+                    if keys - {"ai"}:
+                        code = apply_fixes(code, keys - {"ai"})
+                else:
+                    code = apply_fixes(s["base"], keys)
                 if code is None:
                     skipped.append("%s > %s" % (s["owner"], s["name"]))
             elif self.fix_fmt_all.get() and s["base"]:
@@ -2346,7 +2884,7 @@ class App:
         for sid, code in fixed.items():
             s = self.model.scripts[sid]
             if s["id"] in self._selected_fixes():
-                before += len(analyze_script(s["base"], s["browser"])); after += len(analyze_script(code, s["browser"]))
+                before += len(analyze_script(s["base"] or s["raw"], s["browser"])); after += len(analyze_script(code, s["browser"]))
         msg = "Saved: %s\n\n%d script(s) written." % (dest, len(fixed))
         if before:
             msg += "\nRule findings in fixed scripts: %d before, %d after." % (before, after)
@@ -2398,6 +2936,354 @@ class App:
         self.status.set("Fixed scripts saved to %s" % d)
         messagebox.showinfo("Fixed scripts saved", self._result_text(fixed, skipped, d))
 
+    # ---- AI tab ----
+    def _ai_tab(self):
+        cfg = self.ai_cfg
+        ppw = ttk.PanedWindow(self.tab_ai, orient="vertical"); ppw.pack(fill="both", expand=True)
+        P, bottom = ttk.Frame(ppw), ttk.Frame(ppw)          # settings on top, prompt/response below (drag the divider)
+        ppw.add(P, weight=0); ppw.add(bottom, weight=1)
+        names = list(AI_PROVIDERS)
+        self.ai_provider = tk.StringVar(value=cfg.get("provider") if cfg.get("provider") in AI_PROVIDERS else names[0])
+        self.ai_model, self.ai_base, self.ai_extra, self.ai_maxtok, self.ai_key = (tk.StringVar() for _ in range(5))
+        self.ai_mode = tk.StringVar(value=cfg.get("mode", "api"))
+        self.ai_task = tk.StringVar(value=cfg.get("task", "Review this script"))
+        self.ai_instr = tk.StringVar()
+        self._ai_prev = self.ai_provider.get()
+
+        box = ttk.LabelFrame(P, text=" AI provider ", padding=6); box.pack(fill="x", padx=6, pady=(6, 2))
+        ttk.Label(box, text="Provider").grid(row=0, column=0, sticky="w")
+        pcb = ttk.Combobox(box, textvariable=self.ai_provider, values=names, width=34, state="readonly")
+        pcb.grid(row=0, column=1, sticky="w", padx=4)
+        pcb.bind("<<ComboboxSelected>>", self._ai_provider_changed)
+        ttk.Label(box, text="Model / deployment").grid(row=0, column=2, sticky="e", padx=(12, 4))
+        self.ai_model_cb = ttk.Combobox(box, textvariable=self.ai_model, width=22); self.ai_model_cb.grid(row=0, column=3, sticky="w")
+        ttk.Label(box, text="Endpoint / base URL").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(box, textvariable=self.ai_base, width=40).grid(row=1, column=1, sticky="w", padx=4)
+        ttk.Label(box, text="API version").grid(row=1, column=2, sticky="e", padx=(12, 4))
+        self.ai_extra_entry = ttk.Entry(box, textvariable=self.ai_extra, width=12); self.ai_extra_entry.grid(row=1, column=3, sticky="w")
+        ttk.Label(box, text="Max output tokens").grid(row=2, column=2, sticky="e", padx=(12, 4))
+        ttk.Entry(box, textvariable=self.ai_maxtok, width=8).grid(row=2, column=3, sticky="w")
+        ttk.Label(box, text="API key / token").grid(row=2, column=0, sticky="w")
+        ttk.Entry(box, textvariable=self.ai_key, show="*", width=40).grid(row=2, column=1, sticky="w", padx=4)
+        self.ai_hint = ttk.Label(box, foreground="#555", wraplength=self.px(760), justify="left")
+        self.ai_hint.grid(row=3, column=0, columnspan=4, sticky="w", pady=(2, 0))
+        mf = ttk.Frame(box); mf.grid(row=4, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        ttk.Radiobutton(mf, text="Call the API from this tool", variable=self.ai_mode, value="api").pack(side="left")
+        ttk.Radiobutton(mf, text="Copy the prompt and use the chat website (no key needed)", variable=self.ai_mode, value="copy").pack(side="left", padx=16)
+        ttk.Label(box, text="Keys are used for this session only and are never saved.", foreground="#555").grid(row=5, column=0, columnspan=4, sticky="w")
+
+        tf = ttk.LabelFrame(P, text=" Task ", padding=6); tf.pack(fill="x", padx=6, pady=2)
+        ttk.Label(tf, text="Task").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(tf, textvariable=self.ai_task, values=list(AI_TASKS), width=26, state="readonly").grid(row=0, column=1, sticky="w", padx=4)
+        self.ai_target = ttk.Label(tf, text="Target: none selected", foreground="#1d4ed8")
+        self.ai_target.grid(row=0, column=2, sticky="w", padx=12)
+        ttk.Button(tf, text="Use current script", command=self.ai_use_current).grid(row=0, column=3, sticky="w")
+        ttk.Label(tf, text="Extra instruction / question").grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Entry(tf, textvariable=self.ai_instr).grid(row=1, column=1, columnspan=4, sticky="we", padx=4)
+        tf.columnconfigure(4, weight=1)
+        of = ttk.Frame(tf); of.grid(row=2, column=0, columnspan=5, sticky="w")
+        self.ai_opt = {}
+        for key, text, default in (("findings", "Findings", True), ("metrics", "Metrics", False), ("deps", "Dependencies", True),
+                                   ("fields", "Object fields", False), ("related", "Related service scripts", False),
+                                   ("redact", "Redact credentials", True)):
+            self.ai_opt[key] = tk.BooleanVar(value=cfg.get("opts", {}).get(key, default))
+            ttk.Checkbutton(of, text=text, variable=self.ai_opt[key]).pack(side="left", padx=(0, 10))
+        ttk.Label(tf, text="Team standards (optional, saved)").grid(row=3, column=0, sticky="nw", pady=(4, 0))
+        self.ai_standards = tk.Text(tf, height=2, width=90, wrap="word", font=("TkDefaultFont", 9))
+        self.ai_standards.grid(row=3, column=1, columnspan=4, sticky="we", padx=4, pady=(4, 0))
+        self.ai_standards.insert("1.0", cfg.get("standards", ""))
+
+        bf = ttk.Frame(P, padding=(6, 4)); bf.pack(fill="x")
+        for text, cmd in (("Build prompt", self.ai_build), ("Send to AI", self.ai_send), ("Copy prompt", self.ai_copy),
+                          ("Open chat site", self.ai_open_site), ("Save prompt...", self.ai_save_prompt)):
+            b = ttk.Button(bf, text=text, command=cmd); b.pack(side="left", padx=(0, 6))
+            if text == "Send to AI":
+                self.ai_send_btn = b
+        ttk.Button(bf, text="Export AI bundle...", command=self.export_bundle).pack(side="right")
+        self.ai_progress = ttk.Progressbar(bf, mode="indeterminate", length=self.px(110)); self.ai_progress.pack(side="right", padx=8)
+        self.ai_status = tk.StringVar(value="Pick a script, choose a task, then Build prompt. Nothing is sent until you press Send.")
+        ttk.Label(P, textvariable=self.ai_status, foreground="#555", padding=(8, 0), wraplength=self.px(1000)).pack(fill="x")
+
+        self.ai_nb = ttk.Notebook(bottom); self.ai_nb.pack(fill="both", expand=True, padx=6, pady=4)
+        self.ai_tabs = {}
+        for name in ("Prompt", "System instructions", "Response"):
+            f = ttk.Frame(self.ai_nb); self.ai_nb.add(f, text=name)
+            if name == "Response":
+                rb = ttk.Frame(f, padding=(0, 3)); rb.pack(side="bottom", fill="x")
+                ttk.Button(rb, text="Validate code & preview fix", command=self.ai_validate).pack(side="left")
+                ttk.Button(rb, text="Copy response", command=self.ai_copy_response).pack(side="left", padx=6)
+                ttk.Button(rb, text="Clear", command=lambda: self._put(self.ai_resp, "")).pack(side="left")
+                ttk.Label(rb, foreground="#555", text="  Using a chat website? Paste its answer here, then validate.").pack(side="left")
+            t = tk.Text(f, wrap="word", font=("Consolas", 10), undo=True)
+            sb = ttk.Scrollbar(f, command=t.yview); t.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y"); t.pack(fill="both", expand=True)
+            self.ai_tabs[name] = (f, t)
+        self.ai_prompt, self.ai_system, self.ai_resp = (self.ai_tabs[n][1] for n in ("Prompt", "System instructions", "Response"))
+        self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self._ai_load_provider()
+
+    def _put(self, widget, text):
+        widget.delete("1.0", "end"); widget.insert("1.0", text)
+
+    def _on_tab_changed(self, _e=None):
+        if self.model and self.nb.select() == str(self.tab_ai) and self.ai_sid is None and self.cur_script is not None:
+            self.ai_set_target(self.cur_script)
+
+    def _ai_store(self, name):
+        self.ai_cfg.setdefault("providers", {})[name] = dict(
+            model=self.ai_model.get(), base=self.ai_base.get(), extra=self.ai_extra.get(), maxtok=self.ai_maxtok.get())
+
+    def _ai_load_provider(self):
+        name = self.ai_provider.get()
+        pr, sv = AI_PROVIDERS[name], self.ai_cfg.get("providers", {}).get(name, {})
+        self.ai_model_cb.configure(values=pr["models"])
+        self.ai_model.set(sv.get("model", pr["models"][0] if pr["models"] else ""))
+        base = sv.get("base", pr["base"])
+        if pr["kind"] == "azure" and not base:
+            base = os.environ.get("AZURE_OPENAI_ENDPOINT", "")
+        self.ai_base.set(base); self.ai_extra.set(sv.get("extra", pr["extra"])); self.ai_maxtok.set(str(sv.get("maxtok", 8000)))
+        self.ai_key.set("")
+        self.ai_hint.config(text=pr["note"] + ("  The key can also come from the environment variable %s." % pr["env"] if pr["env"] else ""))
+        self.ai_extra_entry.configure(state="normal" if pr["kind"] == "azure" else "disabled")
+        self._ai_prev = name
+
+    def _ai_provider_changed(self, _e=None):
+        self._ai_store(self._ai_prev)
+        self._ai_load_provider()
+
+    def _ai_save(self):
+        self._ai_store(self.ai_provider.get())
+        self.ai_cfg.update(provider=self.ai_provider.get(), mode=self.ai_mode.get(), task=self.ai_task.get(),
+                           standards=self.ai_standards.get("1.0", "end").strip(),
+                           opts={k: v.get() for k, v in self.ai_opt.items()})
+        save_ai_config(self.ai_cfg)
+
+    def on_close(self):
+        self._ai_save()
+        self.root.destroy()
+
+    def ai_set_target(self, sid, switch=False):
+        self.ai_sid = sid
+        s = self.model.scripts[sid]
+        self.ai_target.config(text="Target: %s > %s" % (s["owner"], s["name"]))
+        if switch:
+            self.nb.select(self.tab_ai)
+
+    def ai_use_current(self):
+        if not self.model or self.cur_script is None:
+            messagebox.showinfo("No script selected", "Open a script first: click one in the Skeleton, or double-click a finding."); return
+        self.ai_set_target(self.cur_script)
+
+    def ai_from_script(self):
+        self.ai_use_current()
+        if self.ai_sid is not None:
+            self.nb.select(self.tab_ai)
+
+    def _ai_opts(self):
+        return {k: v.get() for k, v in self.ai_opt.items()}
+
+    def ai_build(self):
+        if not self.model:
+            self.ai_status.set("Open a SIF file first."); return False
+        try:
+            system, user = build_prompt(self.model, self.ai_task.get(), self.ai_sid, self.ai_instr.get(), self._ai_opts(),
+                                        self.ai_standards.get("1.0", "end"))
+        except ValueError as ex:
+            messagebox.showinfo("Cannot build the prompt", str(ex)); return False
+        self._put(self.ai_system, system); self._put(self.ai_prompt, user)
+        self.ai_nb.select(self.ai_tabs["Prompt"][0])
+        self.ai_status.set("Prompt ready: %s characters (about %s tokens). Edit it if you like, then Send, or Copy it for a chat website."
+                           % (format(len(system) + len(user), ","), format(est_tokens(system + user), ",")))
+        self._ai_save()
+        return True
+
+    def _ai_texts(self):
+        if not self.ai_prompt.get("1.0", "end").strip() and not self.ai_build():
+            return None
+        return self.ai_system.get("1.0", "end").strip(), self.ai_prompt.get("1.0", "end").strip()
+
+    def ai_copy(self):
+        t = self._ai_texts()
+        if not t:
+            return
+        combined = "[INSTRUCTIONS]\n%s\n\n[TASK]\n%s" % t
+        self.root.clipboard_clear(); self.root.clipboard_append(combined)
+        msg = "Copied %s characters. Paste it into the chat, then paste the answer into the Response tab." % format(len(combined), ",")
+        if len(combined) > 30000:
+            msg += " The prompt is long: if the chat box rejects it, untick some context options or attach the AI bundle zip instead."
+        self.ai_status.set(msg)
+        self._ai_save()
+
+    def ai_open_site(self):
+        site = AI_PROVIDERS[self.ai_provider.get()]["site"]
+        if site:
+            webbrowser.open(site)
+        else:
+            self.ai_status.set("This provider has no website to open.")
+
+    def ai_save_prompt(self):
+        t = self._ai_texts()
+        if not t:
+            return
+        p = filedialog.asksaveasfilename(defaultextension=".md", initialfile="sif_prompt.md", filetypes=[("Markdown", "*.md"), ("Text", "*.txt")])
+        if p:
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("[INSTRUCTIONS]\n%s\n\n[TASK]\n%s\n" % t)
+            self.ai_status.set("Prompt saved: %s" % p)
+
+    def ai_send(self):
+        if self.ai_mode.get() == "copy":
+            self.ai_copy(); return
+        t = self._ai_texts()
+        if not t:
+            return
+        system, user = t
+        name = self.ai_provider.get()
+        pr = AI_PROVIDERS[name]
+        key = self.ai_key.get().strip() or (os.environ.get(pr["env"], "") if pr["env"] else "")
+        model, base = self.ai_model.get().strip(), self.ai_base.get().strip()
+        if pr["kind"] != "m365" and not model:
+            messagebox.showinfo("Model missing", "Enter the model name (or the deployment name for Azure)."); return
+        if pr["env"] and not key:
+            messagebox.showinfo("API key missing", "Paste your key into the API key field, or set the environment variable %s." % pr["env"]); return
+        try:
+            maxtok = int(self.ai_maxtok.get())
+        except ValueError:
+            maxtok = 8000
+        if name not in self._ai_confirmed:
+            host = urllib.parse.urlsplit(base).netloc or base
+            if not messagebox.askokcancel("Send code to an AI service?", "This sends about %s characters of your repository code to:\n\n%s\n\n"
+                                          "Check that your company policy allows it. Credentials are redacted only if 'Redact credentials' is ticked."
+                                          "\n\nContinue?" % (format(len(system) + len(user), ","), host)):
+                return
+            self._ai_confirmed.add(name)
+        self._ai_save()
+        self.ai_send_btn.state(["disabled"]); self.ai_progress.start(12)
+        self.ai_status.set("Waiting for %s ..." % name)
+        extra, q, t0 = self.ai_extra.get().strip(), queue.Queue(), time.time()
+
+        def work():
+            try:
+                q.put(("ok", ai_call(pr["kind"], base, key, model, system, user, maxtok, extra)))
+            except AIError as ex:
+                q.put(("err", str(ex)))
+            except Exception as ex:  # noqa
+                q.put(("err", "%s: %s" % (type(ex).__name__, ex)))
+        threading.Thread(target=work, daemon=True).start()
+        self.root.after(150, lambda: self._ai_poll(q, t0))
+
+    def _ai_poll(self, q, t0):
+        try:
+            kind, val = q.get_nowait()
+        except queue.Empty:
+            self.root.after(150, lambda: self._ai_poll(q, t0)); return
+        self.ai_progress.stop(); self.ai_send_btn.state(["!disabled"])
+        self.ai_nb.select(self.ai_tabs["Response"][0])
+        if kind == "err":
+            self._put(self.ai_resp, "ERROR\n\n" + val)
+            self.ai_status.set("The request failed. See the Response tab."); return
+        text, note = val
+        self._put(self.ai_resp, text)
+        has_code = extract_code_block(text) is not None and self.ai_task.get() in ("Suggest a fix (rewrite)", "Custom instruction")
+        self.ai_status.set("Answer received in %.1fs (%s)." % (time.time() - t0, note) +
+                           ("  A code block was found: click 'Validate code & preview fix'." if has_code else ""))
+
+    def ai_copy_response(self):
+        self.root.clipboard_clear(); self.root.clipboard_append(self.ai_resp.get("1.0", "end").strip())
+        self.ai_status.set("Response copied.")
+
+    def ai_validate(self):
+        if not self.model:
+            return
+        code = extract_code_block(self.ai_resp.get("1.0", "end"))
+        if not code:
+            messagebox.showinfo("No code found", "The response has no code block. Ask for a rewrite (task 'Suggest a fix') or paste the code block into the Response tab."); return
+        if self.ai_sid is None:
+            messagebox.showinfo("Pick the target script", "Choose which script this code replaces (click 'Use current script')."); return
+        s = self.model.scripts[self.ai_sid]
+        self.show_ai_diff(self.ai_sid, validate_ai_code(s["base"] or s["raw"], code, s["browser"]))
+
+    def show_ai_diff(self, sid, res):
+        s = self.model.scripts[sid]
+        base = s["base"] or s["raw"]
+        win = tk.Toplevel(self.root)
+        win.title("AI suggestion: %s > %s" % (s["owner"], s["name"]))
+        win.geometry("%dx%d" % (self.px(1000), self.px(680))); win.transient(self.root)
+        lines = ["Rule findings: %d before, %d after     Max complexity: %d before, %d after" % (res["before"], res["after"], res["cc_before"], res["cc_after"])]
+        lines += ["ERROR: " + e for e in res["errors"]] + ["Warning: " + w for w in res["warnings"]]
+        if res["ok"] and not res["warnings"]:
+            lines.append("The automatic checks found no problems. Still review the diff carefully.")
+        ttk.Label(win, text="\n".join(lines), justify="left", wraplength=self.px(960), padding=8,
+                  foreground="#b91c1c" if res["errors"] else ("#92400e" if res["warnings"] else "#14532d")).pack(fill="x")
+        bar = ttk.Frame(win, padding=8); bar.pack(side="bottom", fill="x")
+
+        def add():
+            self.ai_fixes[sid] = res["code"]
+            self.fix_state[(sid, "ai")] = True
+            self.refresh_fixes()
+            win.destroy()
+            self.nb.select(self.tab_fix)
+        ttk.Button(bar, text="Add to Fixes tab", command=add, state="normal" if res["ok"] else "disabled").pack(side="left")
+        ttk.Button(bar, text="Close", command=win.destroy).pack(side="left", padx=8)
+        ttk.Label(bar, foreground="#555", text="Adding it only queues it; nothing is written until you export from the Fixes tab.").pack(side="left")
+        txt = tk.Text(win, font=("Consolas", 10), wrap="none")
+        sy = ttk.Scrollbar(win, command=txt.yview); sx = ttk.Scrollbar(win, orient="horizontal", command=txt.xview)
+        txt.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+        sx.pack(side="bottom", fill="x"); sy.pack(side="right", fill="y"); txt.pack(fill="both", expand=True)
+        txt.tag_configure("add", background="#dcfce7"); txt.tag_configure("del", background="#fee2e2"); txt.tag_configure("hdr", foreground="#6b7280")
+        for line in (make_diff(base, res["code"]) if res["code"] else "No code to compare.").split("\n"):
+            tag = "add" if line.startswith("+") and not line.startswith("+++") else "del" if line.startswith("-") and not line.startswith("---") \
+                else "hdr" if line.startswith(("@@", "+++", "---")) else ""
+            txt.insert("end", line + "\n", tag)
+        txt.configure(state="disabled")
+
+    def ctx_ai(self):
+        node = self.ctx_node
+        if node and node["script"] is not None:
+            self.ai_set_target(node["script"], switch=True)
+        else:
+            self.status.set("Select a script node (marked with >) to ask AI about it.")
+
+    # ---- AI-ready bundle ----
+    def export_bundle(self):
+        if not self.model:
+            messagebox.showinfo("Nothing to export", "Open a SIF file first."); return
+        win = tk.Toplevel(self.root)
+        win.title("Export AI-ready bundle"); win.transient(self.root); win.resizable(False, False)
+        v_red, v_zip, v_obj = tk.BooleanVar(value=True), tk.BooleanVar(value=True), tk.BooleanVar(value=True)
+        ttk.Label(win, justify="left", wraplength=self.px(520), padding=10,
+                  text="Creates a folder with every script as a clean .js file, a manifest, per-function chunks for search/RAG, findings, "
+                       "metrics, the dependency graph, object definitions and ready-made instruction files for Claude (CLAUDE.md), ChatGPT/Codex "
+                       "(AGENTS.md) and GitHub Copilot (.github/copilot-instructions.md).").pack(fill="x")
+        ttk.Checkbutton(win, text="Redact passwords / secrets / tokens (recommended)", variable=v_red).pack(anchor="w", padx=14)
+        ttk.Checkbutton(win, text="Also create a .zip (easy to upload)", variable=v_zip).pack(anchor="w", padx=14)
+        ttk.Checkbutton(win, text="Include object definitions (fields and other child elements)", variable=v_obj).pack(anchor="w", padx=14)
+
+        def go():
+            opts = (v_red.get(), v_zip.get(), v_obj.get())
+            win.destroy()
+            parent = filedialog.askdirectory(title="Choose where to create the bundle folder")
+            if not parent:
+                return
+            name = os.path.splitext(os.path.basename(self.path))[0] + "_ai_bundle"
+            out, n = os.path.join(parent, name), 1
+            while os.path.exists(out) or os.path.exists(out + ".zip"):
+                n += 1; out = os.path.join(parent, "%s_%d" % (name, n))
+            self.root.configure(cursor="watch"); self.root.update_idletasks()
+            try:
+                info = build_bundle(self.model, self.xml_root, os.path.basename(self.path), out, redact=opts[0], make_zip=opts[1],
+                                    with_objects=opts[2], standards=self.ai_standards.get("1.0", "end"))
+            except Exception as ex:  # noqa
+                self.root.configure(cursor="")
+                messagebox.showerror("Export failed", "%s: %s" % (type(ex).__name__, ex)); return
+            self.root.configure(cursor="")
+            self.status.set("AI bundle created: %s" % out)
+            messagebox.showinfo("AI bundle created", "%s\n\n%d files, %d scripts, %d findings.%s\n\nSee README.md inside for how to use it with Claude, ChatGPT and Copilot." % (
+                out, info["files"], info["scripts"], info["findings"], "\nZip: %s" % info["zip"] if info["zip"] else ""))
+        bar = ttk.Frame(win, padding=10); bar.pack(fill="x")
+        ttk.Button(bar, text="Choose folder and export", command=go).pack(side="left")
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="left", padx=8)
+
     # ---- export ----
     def export(self):
         if not self.model:
@@ -2412,6 +3298,10 @@ class App:
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if "--bundle" in sys.argv:
+        i = sys.argv.index("--bundle")
+        if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("--") and sys.argv[i + 1] in args:
+            args.remove(sys.argv[i + 1])
     if "--cli" in sys.argv:
         if not args:
             sys.exit("usage: sif_analyzer.py file.sif --cli")
@@ -2419,6 +3309,17 @@ def main():
         print(summary_text(m, args[0]), "\n")
         for f in m.findings:
             print("[%-6s] %s > %s | line %s | %s: %s" % (f["sev"], f["owner"], f["method"], f["line"], f["rule"], f["tip"]))
+        return
+    if "--bundle" in sys.argv:
+        if not args:
+            sys.exit("usage: sif_analyzer.py file.sif --bundle OUTPUT_DIR [--no-redact] [--no-zip]")
+        i = sys.argv.index("--bundle")
+        out = sys.argv[i + 1] if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("--") else os.path.splitext(args[0])[0] + "_ai_bundle"
+        if out == args[0]:
+            sys.exit("choose an output folder")
+        m = Model(load_xml(args[0]), fmt="--raw" not in sys.argv)
+        info = build_bundle(m, None, os.path.basename(args[0]), out, redact="--no-redact" not in sys.argv, make_zip="--no-zip" not in sys.argv)
+        print("AI bundle written to %s (%d files, %d scripts, %d findings)%s" % (out, info["files"], info["scripts"], info["findings"], "\nZip: " + info["zip"] if info["zip"] else ""))
         return
     if tk is None:
         sys.exit("Tkinter is not available in this Python install.")
