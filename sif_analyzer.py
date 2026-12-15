@@ -8,6 +8,7 @@ static-analysis findings + optimization suggestions for the eScript inside.
 Run:        python sif_analyzer.py [file.sif]
 Headless:   python sif_analyzer.py file.sif --cli   (add --raw to skip code formatting)
 AI bundle: python sif_analyzer.py file.sif --bundle OUTPUT_DIR [--no-redact] [--no-zip]
+Missing:    python sif_analyzer.py file.sif --gaps [report.csv|.md|.json]   (objects you still need to export)
 Build exe:  pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
 """
 import bisect
@@ -539,7 +540,7 @@ REF_ATTRS = {  # attribute on a repository element -> (target object type, edge 
     "APPLET": ("APPLET", "config: applet"),
     "BUSINESS_SERVICE": ("BUSINESS_SERVICE", "config: business service"),
 }
-_Q = r"""\(\s*["']([^"'\n]+)["']"""
+_Q = r"""\(\s*["']([^"'\n]+)["'](?!\s*\+)"""   # (?!\s*\+): "Name " + x is a dynamic name, not the literal "Name "
 _RX_SVC = re.compile(r"\.\s*GetService\s*" + _Q)
 _RX_SVC_VAR = re.compile(r"\b(\w+)\s*=\s*[^;=]*?\.\s*GetService\s*" + _Q)
 _RX_INVOKE = re.compile(r"\b(\w+)\s*\.\s*InvokeMethod\s*" + _Q)
@@ -548,6 +549,15 @@ _RX_BC = re.compile(r"\.\s*GetBusComp\s*" + _Q)
 _RX_WF = re.compile(r"""["']ProcessName["']\s*,\s*["']([^"'\n]+)["']""")
 _RX_CALL = re.compile(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*\(")
 _RX_THIS_CALL = re.compile(r"\bthis\s*\.\s*([A-Za-z_$][\w$]*)\s*\(")
+_RX_VIEW = re.compile(r"\.\s*GotoView\s*" + _Q)
+_RX_IO = re.compile(r"""["']IntObjectName["']\s*,\s*["']([^"'\n]+)["']""")
+_RX_LOV = re.compile(r"""(?:InvokeMethod\s*\(\s*["'](?:LookupValue|LookupName)["']\s*,|\b(?:LookupValue|LookupName)\s*\()\s*["']([^"'\n]+)["']""")
+_RX_BC_VAR = re.compile(r"\b(\w+)\s*=\s*[^;=]*?\.\s*GetBusComp\s*" + _Q)
+_FIELD_OPS = {"GetFieldValue": "read", "GetFormattedFieldValue": "read", "SetFieldValue": "write", "SetFormattedFieldValue": "write",
+              "ActivateField": "activate", "SetSearchSpec": "search"}
+_RX_FIELD = re.compile(r"\b(\w+)\s*\.\s*(%s)\s*\(\s*[\"']([^\"'\n]+)[\"']" % "|".join(_FIELD_OPS))
+# GetService/GetBusObject/GetBusComp whose name is not a plain string literal (variable, expression, concatenation)
+_RX_DYN = re.compile(r"""\.\s*(GetService|GetBusObject|GetBusComp)\s*\(\s*((?![\s"'])[^)\n]{1,80}|["'][^"'\n]*["']\s*\+[^)\n]{0,60})""")
 
 
 def extract_refs(code):
@@ -572,11 +582,43 @@ def extract_refs(code):
             refs.append(("BUSINESS_COMPONENT", m.group(1), "uses business component", fname, ln(m), ""))
         for m in _RX_WF.finditer(seg):
             refs.append(("WORKFLOW_PROCESS", m.group(1), "runs workflow", fname, ln(m), ""))
+        for m in _RX_VIEW.finditer(seg):
+            refs.append(("VIEW", m.group(1), "navigates to view", fname, ln(m), ""))
+        for m in _RX_IO.finditer(seg):
+            refs.append(("INTEGRATION_OBJECT", m.group(1), "uses integration object", fname, ln(m), ""))
         for rx in (_RX_CALL, _RX_THIS_CALL):
             for m in rx.finditer(seg):
                 if m.group(1) not in JS_KEYWORDS:
                     calls.append((fname, m.group(1), ln(m)))
     return refs, calls, [f[0] for f in funcs]
+
+
+def extract_usage(code, owner_bc=None):
+    """What a script does with objects that live outside it. Returns a dict:
+    fields  = [(bc, field, op, function, line)]   fields touched on a business component (op: read/write/activate/search)
+    lovs    = [(lov_type, function, line)]        List-of-Values types looked up (data, never inside a SIF)
+    dynamic = [(call, expression, function, line)] object names that are built at run time and cannot be resolved
+    owner_bc = name of the BC the script belongs to, so that this.GetFieldValue(...) can be attributed."""
+    nc, mk = scan(code)
+    funcs = find_functions(mk) or [("(script)", 0, 0, len(mk) - 1)]
+    out = dict(fields=[], lovs=[], dynamic=[])
+    for fname, s, b, e in funcs:
+        seg = nc[s:e + 1]
+        ln = lambda m, s=s: nc.count("\n", 0, s + m.start()) + 1
+        names = {}                                     # variable -> set of BC names it is assigned from
+        for m in _RX_BC_VAR.finditer(seg):
+            names.setdefault(m.group(1), set()).add(m.group(2))
+        if owner_bc:
+            names.setdefault("this", set()).add(owner_bc)
+        for m in _RX_FIELD.finditer(seg):
+            bcs = names.get(m.group(1))
+            if bcs and len(bcs) == 1:                  # skip variables that point at different BCs in one function
+                out["fields"].append((next(iter(bcs)), m.group(3), _FIELD_OPS[m.group(2)], fname, ln(m)))
+        for m in _RX_LOV.finditer(seg):
+            out["lovs"].append((m.group(1), fname, ln(m)))
+        for m in _RX_DYN.finditer(seg):
+            out["dynamic"].append((m.group(1), m.group(2).strip(), fname, ln(m)))
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -928,6 +970,14 @@ def explain_finding(model, f):
     return "\n".join(out)
 
 
+RULE_HELP["Field not found on business component"] = dict(
+    why="Script calls GetFieldValue, SetFieldValue, ActivateField or SetSearchSpec with a field name that the business component in this SIF does not define. "
+        "At run time Siebel raises an error (or the value is silently empty after ActivateField), and typos here are easy to miss because the name is only a string.",
+    fix="Check the spelling and case against the business component's field list (the Details tab or the object definition in the AI bundle). If the field really "
+        "exists in the target repository, the BC export in this SIF is out of date: re-export it.",
+    before='bc.GetFieldValue("Region Code");   // BC has "Region" only',
+    after='bc.GetFieldValue("Region");')
+
 # --------------------------------------------------------------------------
 # SIF model
 # --------------------------------------------------------------------------
@@ -1111,10 +1161,11 @@ def export_fixed_sif_file(src_path, xml_root, scripts, fixed, dest):
 
 
 def pretty(tag):
-    return tag.replace("_", " ").title()
+    return "LOV Type" if tag == "LOV_TYPE" else tag.replace("_", " ").title()
 
 
-_SHORT = {"BUSINESS_COMPONENT": "BC", "BUSINESS_OBJECT": "BO", "BUSINESS_SERVICE": "Service", "WORKFLOW_PROCESS": "Workflow"}
+_SHORT = {"BUSINESS_COMPONENT": "BC", "BUSINESS_OBJECT": "BO", "BUSINESS_SERVICE": "Service", "WORKFLOW_PROCESS": "Workflow",
+          "INTEGRATION_OBJECT": "Int Object", "LOV_TYPE": "LOV type"}
 
 
 def short_type(tag):
@@ -1135,11 +1186,55 @@ def script_of(el):
     return None
 
 
+# --------------------------------------------------------------------------
+# Information gaps: which objects does this SIF refer to that it does not contain?
+# --------------------------------------------------------------------------
+# Business Services that ship with Siebel. Used only to LOWER the priority of a gap; edit freely.
+STANDARD_SERVICES = {x.lower() for x in (
+    "Workflow Process Manager", "Workflow Utilities", "EAI Siebel Adapter", "EAI XML Converter", "EAI XML Read from File",
+    "EAI XML Write to File", "EAI Data Transformation Engine", "EAI Dispatch Service", "EAI HTTP Transport", "EAI JMS Transport",
+    "EAI MQSeries Server Transport", "Outbound Communications Manager", "Communications Client", "Server Requests",
+    "Data Validation Manager", "Message Bar")}
+
+GAP_HOW = {
+    "BUSINESS_SERVICE": "In Siebel Tools query Business Service by Name and export it to an archive (.sif): you get its scripts, methods and user properties.",
+    "BUSINESS_COMPONENT": "In Siebel Tools query Business Component by Name and export it: fields, joins, multi-value links, picklists and scripts come with it. The underlying table does not.",
+    "BUSINESS_OBJECT": "In Siebel Tools query Business Object by Name and export it: it lists the business components and links that make it up.",
+    "WORKFLOW_PROCESS": "Export the workflow process (the version you actually run) from Siebel Tools, or read its steps in Administration - Business Process.",
+    "VIEW": "Export the view from Siebel Tools; its applets and business object explain what the script is navigating to.",
+    "APPLET": "Export the applet from Siebel Tools to see its business component, controls and scripts.",
+    "INTEGRATION_OBJECT": "Export the integration object from Siebel Tools to see its components and fields.",
+    "LOV_TYPE": "Not a repository object, so it will never be in a SIF. Query it in Administration - Data > List of Values (Type = this value) or export the LOV data.",
+}
+
+
+def custom_prefixes(defined):
+    """Naming prefixes that dominate this SIF's own objects (for example 'ABC'), so a missing object with the
+    same prefix can be recognised as custom work rather than a standard object."""
+    firsts = Counter()
+    for _t, name in defined:
+        m = re.match(r"([A-Za-z][A-Za-z0-9]+)[\s_\-]", name)
+        if m:
+            firsts[m.group(1)] += 1
+    need = max(3, int(0.2 * max(1, len(defined))))
+    return {w for w, n in firsts.most_common(3) if n >= need}
+
+
+def _norm(name):
+    return re.sub(r"\s+", " ", name.strip()).lower()
+
+
+def gap_query(names):
+    """Siebel Tools query-by-example text for a list of names: 'A' OR 'B'."""
+    return " OR ".join(('"%s"' % n) if "'" in n else ("'%s'" % n) for n in names)
+
+
 class Model:
     def __init__(self, root, fmt=True):
         self.root, self.fmt = root, fmt
         self.scripts, self.findings, self._objf = [], [], []
         self.defined, self._cfg, self.metrics, self.top_el = set(), [], [], {}
+        self.gaps, self.dynamic, self._uf, self._ul = [], [], [], []
         self.tag_counts = Counter(e.tag for e in root.iter())
         self.el_index = {id(e): i for i, e in enumerate(root.iter())}
         self.tree = self._node(root, None, "")
@@ -1214,6 +1309,7 @@ class Model:
                              method=method, line=mt["line"], tip=tip, script=s["id"])
                     s["findings"].append(f); self.findings.append(f)
         self._build_graph()
+        self._field_findings()
         self.fix_rows = []
         for sc in self.scripts:
             if self.fmt and sc["formatted"]:
@@ -1251,6 +1347,7 @@ class Model:
     # ---- dependency graph ----
     def _build_graph(self):
         self.nodes, self.edges, self.internal = {}, [], []
+        self._uf, self._ul, self.dynamic = [], [], []
 
         def node(k):
             self.nodes.setdefault(k, {"type": k[0], "name": k[1], "defined": k in self.defined})
@@ -1265,6 +1362,11 @@ class Model:
                 continue
             refs, calls, fnames = extract_refs(sc["code"])
             parsed.append((sc, refs, calls))
+            us = extract_usage(sc["code"], sc["top"][1] if sc["top"][0] == "BUSINESS_COMPONENT" else None)
+            self._uf += [(sc["id"], sc["top"]) + f for f in us["fields"]]
+            self._ul += [(sc["id"], sc["top"]) + l for l in us["lovs"]]
+            self.dynamic += [dict(script=sc["id"], owner=sc["top"][1], owner_type=pretty(sc["top"][0]), call=c, expr=x, func=fn, line=ln)
+                             for c, x, fn, ln in us["dynamic"]]
             funcs_of.setdefault(sc["top"], {}).update({n: sc["id"] for n in fnames if n != "(script)"})
         for sc, refs, calls in parsed:
             for dtype, dname, kind, func, line, detail in refs:
@@ -1281,6 +1383,107 @@ class Model:
             self.out_e.setdefault(e["src"], []).append(e)
             self.in_e.setdefault(e["dst"], []).append(e)
         self.cycles = self._find_cycles()
+        self._build_gaps()
+
+    def _build_gaps(self):
+        """One record per object that scripts or configuration refer to but that is not defined in this SIF,
+        ranked by how much you need it. Scoring (all of it is shown to the user as 'reasons'):
+          +1 per distinct referencing object (max 5)   +2 name carries this SIF's own prefix (custom, not in the standard repository)
+          +2 referenced inside a loop or from a function with complexity over 15 (its behaviour decides whether the finding is real)
+          +2 name is a near-match of a defined object (likely typo)   -3 looks like a standard Siebel service.
+          HIGH >= 5, MEDIUM >= 3, otherwise LOW."""
+        prefixes = custom_prefixes(self.defined)
+        by_type, lower = {}, {}
+        for t, n in self.defined:
+            by_type.setdefault(t, []).append(n)
+            lower[(t, _norm(n))] = n
+        loops = {(f["script"], f["line"]) for f in self.findings if f["rule"] == "Heavy call inside loop"}
+        cc = {(mt["script"], mt["name"]): mt["cc"] for mt in self.metrics}
+
+        def hot_reasons(sites):
+            r = []
+            if any((x["script"], x["line"]) in loops for x in sites if x["script"] is not None):
+                r.append("It is referenced inside a loop (see the 'Heavy call inside loop' finding); what it does decides how costly that is.")
+            worst = max((cc.get((x["script"], x["func"]), 0) for x in sites if x["script"] is not None), default=0)
+            if worst > 15:
+                r.append("It is referenced from a very complex function (complexity %d)." % worst)
+            return r
+        fields = {}                                       # BC name -> {field: {"ops": set, "n": count}}
+        for _sid, _top, bc, fld, op, _fn, _ln in self._uf:
+            d = fields.setdefault(bc, {}).setdefault(fld, {"ops": set(), "n": 0})
+            d["ops"].add(op); d["n"] += 1
+        out = []
+
+        def finish(rec):
+            sc = min(rec["n_users"], 5) + (2 if rec["origin"] == "custom" else 0) + (2 if rec["hot"] else 0) \
+                + (2 if rec["near"] else 0) - (3 if rec["origin"] == "standard" else 0)
+            rec["score"] = sc
+            rec["priority"] = "HIGH" if sc >= 5 else "MEDIUM" if sc >= 3 else "LOW"
+            r = rec["reasons"]
+            r.insert(0, "Referenced by %d object(s) in %d place(s)." % (rec["n_users"], rec["n_sites"]))
+            if rec["origin"] == "custom":
+                r.append("The name carries this SIF's own prefix (%s), so it is custom and will not be in the standard repository." % rec["prefix"])
+            if rec["origin"] == "standard":
+                r.append("Looks like a standard Siebel object, so you can usually skip it.")
+            r.extend(rec["hot"])
+            if rec["near"]:
+                r.append("Possible misspelling: a similar object IS defined here (%s). Check the name in the script." % ", ".join("'%s'" % n for n in rec["near"]))
+            out.append(rec)
+
+        for k, nd in self.nodes.items():
+            if nd["defined"]:
+                continue
+            ins = [e for e in self.in_e.get(k, ()) if e["src"] != k]
+            sites = [dict(script=e["script"], line=e["line"], func=e["func"], kind=e["kind"], detail=e["detail"], src=e["src"]) for e in ins]
+            users = sorted({e["src"] for e in ins})
+            methods = sorted({e["detail"][7:] for e in ins if e["detail"].startswith("method ")})
+            fl = sorted(fields.get(k[1], {}).items()) if k[0] == "BUSINESS_COMPONENT" else []
+            near = []
+            cand = by_type.get(k[0], [])
+            if (k[0], _norm(k[1])) in lower:
+                near = [lower[(k[0], _norm(k[1]))]]
+            elif cand:
+                near = difflib.get_close_matches(k[1], [c for c in cand if abs(len(c) - len(k[1])) <= 3], n=2, cutoff=0.88)
+            first = re.match(r"([A-Za-z][A-Za-z0-9]+)[\s_\-]", k[1])
+            origin = "standard" if (k[0] == "BUSINESS_SERVICE" and _norm(k[1]) in STANDARD_SERVICES) else \
+                     "custom" if (first and first.group(1) in prefixes) else "unknown"
+            rec = dict(key=k, type=k[0], name=k[1], origin=origin, prefix=first.group(1) if first else "", users=users, n_users=len(users),
+                       n_sites=len(sites), sites=sites, methods=methods, near=near, hot=hot_reasons(sites),
+                       fields=[(f, sorted(d["ops"]), d["n"]) for f, d in fl], reasons=[], how=GAP_HOW.get(k[0], "Export it from Siebel Tools."))
+            finish(rec)
+        # List-of-Values types: data, never part of a SIF
+        lov = {}
+        for sid, top, name, fn, ln in self._ul:
+            lov.setdefault(name, []).append(dict(script=sid, line=ln, func=fn, kind="looks up LOV type", detail="", src=top))
+        for name, sites in lov.items():
+            users = sorted({x["src"] for x in sites})
+            rec = dict(key=("LOV_TYPE", name), type="LOV_TYPE", name=name, origin="data", prefix="", users=users, n_users=len(users), n_sites=len(sites),
+                       sites=sites, methods=[], near=[], hot=hot_reasons(sites), fields=[], reasons=[], how=GAP_HOW["LOV_TYPE"])
+            finish(rec)
+        out.sort(key=lambda g: (SEV_ORDER[g["priority"]], -g["score"], short_type(g["type"]), g["name"].lower()))
+        self.gaps = out
+
+    SYSTEM_FIELDS = {"id", "created", "created by", "updated", "updated by", "conflict id", "mod id", "created by name", "updated by name"}
+
+    def _field_findings(self):
+        """Fields a script uses on a BC that IS defined in this SIF but has no such field (usually a typo)."""
+        defs = {}
+        for (t, n), el in self.top_el.items():
+            if t == "BUSINESS_COMPONENT":
+                names = {_norm(c.get("NAME", "")) for c in el if c.tag == "FIELD" or c.tag.endswith("_FIELD")}
+                if names:                                  # skip BCs exported without fields
+                    defs[n] = names
+        seen = set()
+        for sid, _top, bc, fld, op, fn, ln in self._uf:
+            names = defs.get(bc)
+            if names is None or _norm(fld) in names or _norm(fld) in self.SYSTEM_FIELDS or (sid, fn, bc, _norm(fld)) in seen:
+                continue
+            seen.add((sid, fn, bc, _norm(fld)))
+            s = self.scripts[sid]
+            f = dict(sev="MEDIUM", rule="Field not found on business component", project=s["project"], owner_type=s["owner_type"], owner=s["owner"],
+                     method=s["name"] if fn in ("(script)", s["name"]) else "%s > %s" % (s["name"], fn), line=ln, script=sid,
+                     tip="Field '%s' (%s) is not defined on business component '%s' in this SIF. Check the spelling, or re-export the BC if it is out of date." % (fld, op, bc))
+            s["findings"].append(f); self.findings.append(f)
 
     def _find_cycles(self):
         adj = {}
@@ -1366,6 +1569,11 @@ td,th{border:1px solid #ddd;padding:5px 8px;text-align:left;vertical-align:top}t
         html.escape("%s: %s" % (pretty(e["dst"][0]), e["dst"][1])),
         html.escape(model.scripts[e["script"]]["name"] if e["script"] is not None else ""), e["line"] or "")
         for e in model.edges)
+    g_rows = "".join("<tr class='%s'><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td><td>%s</td><td>%s</td></tr>" % (
+        g["priority"], g["priority"], html.escape(pretty(g["type"])), html.escape(g["name"]), g["origin"], g["n_users"],
+        html.escape(gap_what(g, 12)), html.escape(" ".join(g["reasons"]))) for g in model.gaps)
+    doc += ("<h3>Objects used but not in this SIF (export these next)</h3><table><tr><th>Priority</th><th>Type</th><th>Name</th><th>Origin</th>"
+            "<th>Used by</th><th>What the scripts use</th><th>Why</th></tr>%s</table>" % g_rows)
     doc += ("<h3>Complexity and maintainability</h3><table><tr><th>Object</th><th>Script</th><th>Function</th><th>LOC</th>"
             "<th>CC</th><th>Nesting</th><th>Params</th><th>MI</th><th>Grade</th></tr>%s</table>"
             "<h3>Dependencies</h3><table><tr><th>From</th><th>Kind</th><th>To</th><th>Script</th><th>Line</th></tr>%s</table>" % (m_rows, e_rows))
@@ -1403,6 +1611,113 @@ def write_graph(model, path):
         lines += ['  %s -->|%s| %s' % (ids[a], q(", ".join(sorted(kinds))), ids[b]) for (a, b), kinds in pairs.items()]
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
+
+
+def gap_groups(model, gaps=None):
+    """{type: [names]} in priority order, for the missing-object request list."""
+    out = {}
+    for g in (model.gaps if gaps is None else gaps):
+        out.setdefault(g["type"], []).append(g["name"])
+    return out
+
+
+def gap_site_text(model, x):
+    if x["script"] is None:
+        return "%s (config)" % (x["detail"] or short_kind(x["kind"]))
+    s = model.scripts[x["script"]]
+    return "%s > %s, line %d%s" % (s["owner"], s["name"], x["line"], " (%s)" % x["detail"] if x["detail"] else "")
+
+
+def gap_what(g, limit=6):
+    """One-line 'what the scripts do with it' for tables."""
+    bits = []
+    if g["methods"]:
+        bits.append("Methods: " + ", ".join(g["methods"][:limit]) + (" +%d" % (len(g["methods"]) - limit) if len(g["methods"]) > limit else ""))
+    if g["fields"]:
+        bits.append("Fields: " + ", ".join(f for f, _o, _n in g["fields"][:limit]) + (" +%d" % (len(g["fields"]) - limit) if len(g["fields"]) > limit else ""))
+    return "; ".join(bits)
+
+
+def gap_request_text(model, src="", gaps=None):
+    """Plain-text list of what to export next, with a ready-to-paste Siebel Tools query per object type."""
+    gaps = model.gaps if gaps is None else gaps
+    out = ["OBJECTS NEEDED THAT ARE NOT IN %s" % (os.path.basename(src) if src else "THIS SIF"), "",
+           "%d object(s) are referenced by the scripts or configuration but are not defined here." % len(gaps),
+           "Export them from Siebel Tools to another .sif. In Tools, query the Name column with the text below (query-by-example syntax).", ""]
+    std = [g for g in gaps if g["origin"] == "standard" and not g["near"]]
+    typo = [g for g in gaps if g["near"]]
+    grp = gap_groups(model, [g for g in gaps if g not in std and g not in typo])
+    for t, names in sorted(grp.items(), key=lambda kv: short_type(kv[0])):
+        if t == "LOV_TYPE":
+            out += ["List of Values types (%d), data to check in Administration - Data > List of Values:" % len(names), "  " + ", ".join(names), ""]
+        else:
+            out += ["%s (%d):" % (pretty(t), len(names)), "  " + gap_query(names), ""]
+    if typo:
+        out += ["Probably misspelled (a similar object IS defined here). Fix the name in the script before exporting anything:"]
+        out += ["  %s: '%s'  ->  did you mean '%s'?" % (pretty(g["type"]), g["name"], g["near"][0]) for g in typo] + [""]
+    if std:
+        out += ["Likely standard Siebel objects, left out of the queries above (usually no need to export): " + ", ".join(g["name"] for g in std), ""]
+    out.append("DETAILS (highest priority first)")
+    for g in gaps:
+        out.append("")
+        out.append("[%s] %s: %s    (%s)" % (g["priority"], pretty(g["type"]), g["name"], {"custom": "custom", "standard": "likely standard", "data": "data", "unknown": "unknown origin"}[g["origin"]]))
+        for r in g["reasons"]:
+            out.append("   - " + r)
+        w = gap_what(g, 12)
+        if w:
+            out.append("   - What the scripts use: " + w)
+        for x in g["sites"][:5]:
+            out.append("   - Referenced at: " + gap_site_text(model, x))
+        if len(g["sites"]) > 5:
+            out.append("   - ... and %d more place(s)" % (len(g["sites"]) - 5))
+    if model.dynamic:
+        out += ["", "UNRESOLVED DYNAMIC REFERENCES (%d). The target names are built at run time, so more objects may be needed:" % len(model.dynamic)]
+        for d in model.dynamic:
+            out.append("   - %s > %s, line %d: %s(%s)" % (d["owner"], model.scripts[d["script"]]["name"], d["line"], d["call"], d["expr"]))
+    return "\n".join(out)
+
+
+def write_gaps(model, path, src=""):
+    """Write the missing-object list as .csv, .json or text/markdown (by extension)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".csv":
+        with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+            w = csv.writer(fh)
+            w.writerow(["Priority", "Type", "Name", "Origin", "Used by objects", "References", "Methods used", "Fields used", "Possible misspelling of",
+                        "Why it matters", "Used by", "How to get it"])
+            for g in model.gaps:
+                w.writerow([g["priority"], pretty(g["type"]), g["name"], g["origin"], g["n_users"], g["n_sites"], ", ".join(g["methods"]),
+                            ", ".join("%s (%s)" % (f, "/".join(o)) for f, o, _n in g["fields"]), ", ".join(g["near"]), " ".join(g["reasons"]),
+                            "; ".join("%s: %s" % (pretty(u[0]), u[1]) for u in g["users"]), g["how"]])
+            for d in model.dynamic:
+                w.writerow(["REVIEW", "Dynamic reference", d["expr"], "", "", 1, "", "", "", "Object name built at run time; cannot be resolved.",
+                            "%s: %s > %s line %d" % (d["owner_type"], d["owner"], model.scripts[d["script"]]["name"], d["line"]), ""])
+    elif ext == ".json":
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(dict(source=os.path.basename(src), missing=[dict(
+                priority=g["priority"], type=g["type"], name=g["name"], origin=g["origin"], used_by=["%s: %s" % u for u in g["users"]], references=g["n_sites"],
+                methods=g["methods"], fields=[dict(field=f, ops=o, count=n) for f, o, n in g["fields"]], possible_misspelling_of=g["near"],
+                reasons=g["reasons"], how_to_get=g["how"], where=[gap_site_text(model, x) for x in g["sites"]]) for g in model.gaps],
+                dynamic_references=[dict(owner=d["owner"], script=model.scripts[d["script"]]["name"], function=d["func"], line=d["line"],
+                                         call=d["call"], expression=d["expr"]) for d in model.dynamic],
+                tools_queries={t: gap_query(n) for t, n in gap_groups(model).items() if t != "LOV_TYPE"}), fh, indent=1, ensure_ascii=False)
+    else:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(gap_request_text(model, src) + "\n")
+
+
+def gap_summary_lines(model, limit=10):
+    c = Counter(g["priority"] for g in model.gaps)
+    out = ["", "INFORMATION GAPS (objects used here but not defined in this SIF)",
+           "  Missing objects : %d  (High %d, Medium %d, Low %d)" % (len(model.gaps), c["HIGH"], c["MEDIUM"], c["LOW"]),
+           "  Unresolved dynamic references : %d" % len(model.dynamic)]
+    if model.gaps:
+        out.append("  Export these first (see the Missing objects tab or --gaps for the full list):")
+        for g in model.gaps[:limit]:
+            out.append("    [%-6s] %s: %s%s" % (g["priority"], pretty(g["type"]), g["name"], "   <- possible typo of '%s'" % g["near"][0] if g["near"] else ""))
+        if len(model.gaps) > limit:
+            out.append("    ... and %d more" % (len(model.gaps) - limit))
+    return out
 
 
 def summary_text(model, path):
@@ -1444,6 +1759,7 @@ def summary_text(model, path):
                 "  Unreferenced business services : %d" % len(unref),
                 "  Most depended-on objects:"]
         out += ["    %3d  %s: %s" % (len(model.callers(k)), pretty(k[0]), k[1]) for k in top] or ["    none"]
+    out += gap_summary_lines(model)
     out += ["", "ELEMENT TYPES IN FILE"]
     out += ["  %5d  %s" % (n, t) for t, n in model.tag_counts.most_common(12)]
     return "\n".join(out)
@@ -1508,6 +1824,7 @@ Facts about the code you will see:
 Rules for your answers:
 - Only use Siebel methods you are sure exist. If unsure, say so instead of inventing an API.
 - Base statements on the provided code and context. When the context is not enough, say exactly what is missing.
+- Objects listed as "NOT in this export" are unknown to you. Say what you would need to see instead of guessing what they do.
 - Reference code as [Object > Script, line N].
 - Be concise and concrete. Use Markdown."""
 
@@ -1571,6 +1888,21 @@ def _dep_lines(model, key, limit=25):
     return out
 
 
+def _gap_lines(model, key, limit=15):
+    """Objects this object depends on that are NOT in the SIF, so the AI knows what it cannot see."""
+    out = []
+    if not key:
+        return out
+    miss = [g for g in model.gaps if key in g["users"]][:limit]
+    if miss:
+        out.append("- Referenced but NOT in this export (do not guess what they do): " + "; ".join(
+            "%s \"%s\"%s" % (short_type(g["type"]), g["name"], " (%s)" % gap_what(g) if gap_what(g) else "") for g in miss))
+    dyn = [d for d in model.dynamic if d["owner"] == key[1]][:limit]
+    if dyn:
+        out.append("- Names built at run time (target unknown): " + "; ".join("%s(%s) line %d" % (d["call"], d["expr"], d["line"]) for d in dyn))
+    return out
+
+
 def build_context(model, sid, opts, budget=70000):
     """Context text for one target script."""
     s = model.scripts[sid]
@@ -1589,7 +1921,7 @@ def build_context(model, sid, opts, budget=70000):
         parts += ["## Metrics", "\n".join("- %s: %d lines of code, cyclomatic complexity %d, nesting %d, maintainability index %.1f (%s)" % (
             m["name"], m["loc"], m["cc"], m["nest"], m["mi"], m["grade"]) for m in compute_metrics(code))]
     if opts.get("deps") and s["top"]:
-        parts += ["## Dependencies of this object (from the SIF)", "\n".join(_dep_lines(model, s["top"])) or "None found."]
+        parts += ["## Dependencies of this object (from the SIF)", "\n".join(_dep_lines(model, s["top"]) + _gap_lines(model, s["top"])) or "None found."]
     if opts.get("fields") and s["top"] in model.top_el:
         el = model.top_el[s["top"]]
         attrs = ", ".join("%s=%s" % (k, v[:60]) for k, v in el.attrib.items() if k != "SCRIPT")
@@ -1628,6 +1960,9 @@ def retrieve_context(model, question, k=6, budget=60000):
         by_type.setdefault(t, []).append(n)
     over = ["- %s: %d (%s%s)" % (short_type(t), len(v), ", ".join(v[:12]), " ..." if len(v) > 12 else "") for t, v in sorted(by_type.items())]
     parts = ["## Repository overview", "\n".join(over) or "(no top-level objects)"]
+    if model.gaps:
+        parts.append("Referenced by scripts but NOT in this export (their behaviour is unknown): " + ", ".join(
+            "%s: %s" % (short_type(g["type"]), g["name"]) for g in model.gaps[:20]) + (" ..." if len(model.gaps) > 20 else ""))
     if not scored:
         parts.append("No script matched the keywords in the question.")
     seen = set()
@@ -1817,6 +2152,7 @@ This folder was generated by SIF Analyzer from `{src}`. It contains the eScript 
 - `metrics/functions.csv` - lines of code, cyclomatic complexity, nesting, maintainability index per function.
 - `graph/dependencies.csv|json|mmd` - which object uses which (services, business objects, components, applets, workflows).
 - `objects/*.json` - object definitions (attributes and child elements such as fields).
+- `gaps/missing_objects.md|csv|json` - objects the scripts use that are NOT in this export (with priority, what is used from them and where), plus run-time-built names that could not be resolved.
 - `ALL_SCRIPTS_part*.md` - every script in a few large Markdown files, for tools that accept only a few attachments.
 
 ## Siebel conventions you must respect
@@ -1830,6 +2166,7 @@ This folder was generated by SIF Analyzer from `{src}`. It contains the eScript 
 - When proposing a change, return the COMPLETE corrected script in one code block, never a fragment, and list what changed and why.
 - Prefer the existing findings and dependency graph over guessing; say what is missing when the data is not enough.
 - Never invent object names, fields or methods that are not in the export.
+- Anything listed in `gaps/` is NOT in the export. Do not guess what those objects do; say what you would need to see (their export) before drawing a conclusion that depends on them.
 {standards}"""
 
 
@@ -1894,7 +2231,8 @@ def build_bundle(model, xml_root, src_name, out_dir, redact=True, make_zip=True,
 
     put("manifest.json", json.dumps(dict(
         source_file=src_name, generated_by="SIF Analyzer", scripts=man_scripts, objects=objects,
-        counts=dict(scripts=len(man_scripts), objects=len(objects), findings=len(all_findings), edges=len(model.edges))), indent=1, ensure_ascii=False))
+        counts=dict(scripts=len(man_scripts), objects=len(objects), findings=len(all_findings), edges=len(model.edges),
+                    missing_objects=len(model.gaps), dynamic_references=len(model.dynamic))), indent=1, ensure_ascii=False))
     put("scripts_index.csv", "id,file,project,object_type,object,script,kind,lines,findings,max_cc\n" + "".join(
         '%d,"%s","%s","%s","%s","%s",%s,%d,%d,%d\n' % (m["id"], m["file"], m["project"].replace('"', "'"), m["object_type"], m["object"].replace('"', "'"),
                                                       m["script"].replace('"', "'"), m["kind"], m["lines"], m["findings"], m["max_cc"]) for m in man_scripts))
@@ -1923,6 +2261,12 @@ def build_bundle(model, xml_root, src_name, out_dir, redact=True, make_zip=True,
         write_graph(model, os.path.join(out_dir, "graph", "dependencies.mmd"))
         written += ["graph/dependencies.csv", "graph/dependencies.mmd"]
 
+    # information gaps: what the export does NOT contain
+    put("gaps/missing_objects.md", gap_request_text(model, src_name))
+    write_gaps(model, os.path.join(out_dir, "gaps", "missing_objects.csv"), src_name)
+    write_gaps(model, os.path.join(out_dir, "gaps", "missing_objects.json"), src_name)
+    written += ["gaps/missing_objects.csv", "gaps/missing_objects.json"]
+
     # all scripts in a few Markdown files
     part, size, n = [], 0, 1
     for sec in sections + [None]:
@@ -1936,14 +2280,14 @@ def build_bundle(model, xml_root, src_name, out_dir, redact=True, make_zip=True,
     for rel in ("AI_INSTRUCTIONS.md", "CLAUDE.md", "AGENTS.md", ".github/copilot-instructions.md"):
         put(rel, instr)
     sev = Counter(f["severity"] for f in all_findings)
-    put("README.md", "# AI-ready export of %s\n\n- Scripts: %d\n- Objects: %d\n- Findings: %d (High %d, Medium %d, Low %d)\n- Dependencies: %d\n- Credentials redacted: %s\n\n"
+    put("README.md", "# AI-ready export of %s\n\n- Scripts: %d\n- Objects: %d\n- Findings: %d (High %d, Medium %d, Low %d)\n- Dependencies: %d\n- Credentials redacted: %s\n- Objects used but missing from the export: %d (see `gaps/`)\n\n"
         "## How to use it\n"
         "- **Claude Code / Claude.ai:** open or attach this folder (or the .zip). `CLAUDE.md` is read automatically by Claude Code.\n"
         "- **ChatGPT / Codex:** attach `ALL_SCRIPTS_part*.md`, `findings/findings.csv` and `graph/dependencies.csv`, or point an agent at this folder (it reads `AGENTS.md`).\n"
         "- **Microsoft Copilot / GitHub Copilot:** open this folder in VS Code (Copilot reads `.github/copilot-instructions.md`), or attach the same files in Copilot chat.\n"
         "- **Your own RAG pipeline:** index `chunks.jsonl` (one record per function, with metadata).\n\n"
         "See `AI_INSTRUCTIONS.md` for the layout and the rules the AI should follow. Review any AI-written change before importing it, and test in a non-production repository.\n" % (
-            src_name, len(man_scripts), len(objects), len(all_findings), sev["HIGH"], sev["MEDIUM"], sev["LOW"], len(model.edges), "yes" if redact else "no"))
+            src_name, len(man_scripts), len(objects), len(all_findings), sev["HIGH"], sev["MEDIUM"], sev["LOW"], len(model.edges), "yes" if redact else "no", len(model.gaps)))
 
     zip_path = None
     if make_zip:
@@ -2034,10 +2378,10 @@ class App:
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
 
         self.nb = ttk.Notebook(pw); pw.add(self.nb, weight=3)
-        (self.tab_sum, self.tab_find, self.tab_fix, self.tab_met, self.tab_dep, self.tab_srch, self.tab_ai, self.tab_script, self.tab_det) = (
-            ttk.Frame(self.nb) for _ in range(9))
+        (self.tab_sum, self.tab_find, self.tab_fix, self.tab_met, self.tab_dep, self.tab_gap, self.tab_srch, self.tab_ai, self.tab_script, self.tab_det) = (
+            ttk.Frame(self.nb) for _ in range(10))
         for t, n in ((self.tab_sum, "Summary"), (self.tab_find, "Findings"), (self.tab_met, "Metrics"),
-                     (self.tab_dep, "Dependencies"), (self.tab_srch, "Search"), (self.tab_fix, "Fixes"), (self.tab_ai, "AI"), (self.tab_script, "Script"), (self.tab_det, "Details")):
+                     (self.tab_dep, "Dependencies"), (self.tab_gap, "Missing objects"), (self.tab_srch, "Search"), (self.tab_fix, "Fixes"), (self.tab_ai, "AI"), (self.tab_script, "Script"), (self.tab_det, "Details")):
             self.nb.add(t, text=n)
 
         self.sum_text = self._text(self.tab_sum, font=("Consolas", 10))
@@ -2094,7 +2438,7 @@ class App:
         self.stext.tag_configure("match", background="#4f46e5", foreground="#ffffff")   # above focus so matches stay visible
         self.stext.bind("<ButtonRelease-1>", self.on_script_click)
         self.gutter.bind("<MouseWheel>", lambda e: (self.stext.yview_scroll(-1 * (e.delta // 120), "units"), "break")[1])
-        self._metrics_tab(); self._deps_tab(); self._search_tab(); self._fixes_tab(); self._ai_tab(); self._tree_menu()
+        self._metrics_tab(); self._deps_tab(); self._gaps_tab(); self._search_tab(); self._fixes_tab(); self._ai_tab(); self._tree_menu()
 
     def _text(self, parent, side="top", expand=True, **kw):
         kw.setdefault("wrap", "none")
@@ -2168,7 +2512,7 @@ class App:
         for t in (self.uses_tree, self.used_tree):
             t.delete(*t.get_children())
         self.stree.delete(*self.stree.get_children()); self.s_info.config(text="Search every script and/or object names and attributes.")
-        self.refresh_metrics(); self.refresh_deps(); self.refresh_fixes()
+        self.refresh_metrics(); self.refresh_deps(); self.refresh_fixes(); self.refresh_gaps()
         self._set(self.sum_text, summary_text(self.model, path))
         self.refresh_findings()
         if keep_view and self.cur_script is not None and self.cur_script < len(self.model.scripts):
@@ -2631,6 +2975,141 @@ class App:
         if p:
             write_graph(self.model, p)
             self.status.set("Graph saved: %s" % p)
+
+    # ---- missing objects tab ----
+    def _gaps_tab(self):
+        bar = ttk.Frame(self.tab_gap, padding=4); bar.pack(fill="x")
+        self.gap_q, self.gap_pri = tk.StringVar(), tk.StringVar(value="All")
+        self.gap_type, self.gap_std = tk.StringVar(value="All"), tk.BooleanVar(value=False)
+        ttk.Entry(bar, textvariable=self.gap_q, width=16).pack(side="left")
+        cp = ttk.Combobox(bar, textvariable=self.gap_pri, values=["All", "HIGH", "MEDIUM", "LOW"], width=8, state="readonly"); cp.pack(side="left", padx=4)
+        self.gap_cb = ttk.Combobox(bar, textvariable=self.gap_type, values=["All"], width=14, state="readonly"); self.gap_cb.pack(side="left")
+        ttk.Checkbutton(bar, text="Hide likely-standard", variable=self.gap_std, command=self.refresh_gaps).pack(side="left", padx=6)
+        for cb in (cp, self.gap_cb):
+            cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_gaps())
+        self.gap_q.trace_add("write", lambda *a: self.refresh_gaps())
+        ttk.Button(bar, text="Export list...", command=self.gap_export).pack(side="right")
+        ttk.Button(bar, text="Copy Tools query", command=self.gap_copy_query).pack(side="right", padx=6)
+        ttk.Button(bar, text="Show in Dependencies", command=self.gap_to_deps).pack(side="right")
+        self.gap_head = ttk.Label(self.tab_gap, padding=(6, 0, 6, 4), foreground="#555", wraplength=self.px(1000), justify="left",
+                                  text="Objects the scripts and configuration use that are not defined in this SIF, ranked by how much you need them. "
+                                       "Export the High ones first, then load the new .sif and re-check: each level can reveal more.")
+        self.gap_head.pack(fill="x")
+        pw = ttk.PanedWindow(self.tab_gap, orient="vertical"); pw.pack(fill="both", expand=True)
+        top = ttk.Frame(pw); pw.add(top, weight=3)
+        cols = ("pri", "type", "name", "used", "refs", "origin", "what", "note")
+        self.gtree = ttk.Treeview(top, columns=cols, show="headings", selectmode="browse")
+        for c, h, w in zip(cols, ("Priority", "Type", "Name", "Used by", "Refs", "Origin", "What the scripts use", "Note"),
+                           (70, 80, 200, 60, 45, 70, 230, 170)):
+            self.gtree.heading(c, text=h, command=lambda c=c: self.sort_tree(self.gtree, c, self._sort_gap))
+            self.gtree.column(c, width=self.px(w), anchor="e" if c in ("used", "refs") else "w", stretch=(c in ("what", "note")))
+        self._sort_gap = {}
+        gs = ttk.Scrollbar(top, command=self.gtree.yview); self.gtree.configure(yscrollcommand=gs.set)
+        gs.pack(side="right", fill="y"); self.gtree.pack(fill="both", expand=True)
+        for sv, col in SEV_BG.items():
+            self.gtree.tag_configure(sv, background=col)
+        self.gtree.bind("<<TreeviewSelect>>", self.on_gap_select)
+        bot = ttk.Frame(pw); pw.add(bot, weight=2)
+        bot.columnconfigure(0, weight=1); bot.columnconfigure(1, weight=1); bot.rowconfigure(2, weight=1)
+        self.gap_info = ttk.Label(bot, padding=4, justify="left", wraplength=self.px(1000), text="Select a row to see why it matters and how to get it.")
+        self.gap_info.grid(row=0, column=0, columnspan=2, sticky="we")
+        ttk.Label(bot, text="Where it is referenced (double-click to open)", font=("TkDefaultFont", 9, "bold"), padding=(4, 2)).grid(row=1, column=0, sticky="w")
+        ttk.Label(bot, text="Unresolved dynamic references (whole SIF)", font=("TkDefaultFont", 9, "bold"), padding=(4, 2)).grid(row=1, column=1, sticky="w")
+        self.gsites = self._gap_list(bot, 0, ("obj", "where"), (("obj", "Object", 170), ("where", "Script : line", 230)))
+        self.gdyn = self._gap_list(bot, 1, ("obj", "expr"), (("obj", "Where", 230), ("expr", "Call", 200)))
+
+    def _gap_list(self, parent, col, cols, spec):
+        f = ttk.Frame(parent); f.grid(row=2, column=col, sticky="nsew")
+        t = ttk.Treeview(f, columns=cols, show="headings", selectmode="browse")
+        for c, h, w in spec:
+            t.heading(c, text=h); t.column(c, width=self.px(w), stretch=True)
+        sb = ttk.Scrollbar(f, command=t.yview); t.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y"); t.pack(fill="both", expand=True)
+        t.rows = {}
+        t.bind("<Double-1>", lambda e, t=t: self.on_gap_row(t))
+        return t
+
+    def _gap_filtered(self):
+        q, pri, ty, hide = self.gap_q.get().lower().strip(), self.gap_pri.get(), self.gap_type.get(), self.gap_std.get()
+        return [g for g in self.model.gaps
+                if (pri == "All" or g["priority"] == pri) and (ty == "All" or short_type(g["type"]) == ty)
+                and not (hide and g["origin"] == "standard") and (not q or q in ("%s %s" % (short_type(g["type"]), g["name"])).lower())]
+
+    def refresh_gaps(self):
+        self.gtree.delete(*self.gtree.get_children()); self.gap_rows = {}
+        for t in (self.gsites, self.gdyn):
+            t.delete(*t.get_children()); t.rows = {}
+        if not self.model:
+            return
+        m = self.model
+        self.gap_cb.configure(values=["All"] + sorted({short_type(g["type"]) for g in m.gaps}))
+        c = Counter(g["priority"] for g in m.gaps)
+        self.gap_head.config(text="%d missing object(s): High %d, Medium %d, Low %d. %d unresolved dynamic reference(s). "
+                                  "Export the High ones first, then open the new .sif and re-check: each level can reveal more." % (
+                                      len(m.gaps), c["HIGH"], c["MEDIUM"], c["LOW"], len(m.dynamic)))
+        for i, g in enumerate(self._gap_filtered()):
+            note = ("Typo? '%s'" % g["near"][0]) if g["near"] else ""
+            iid = str(i)
+            self.gtree.insert("", "end", iid=iid, tags=(g["priority"],), values=(
+                g["priority"], short_type(g["type"]), g["name"], g["n_users"], g["n_sites"],
+                {"custom": "custom", "standard": "standard?", "data": "data", "unknown": "unknown"}[g["origin"]], gap_what(g), note))
+            self.gap_rows[iid] = g
+        for d in m.dynamic:
+            sc = m.scripts[d["script"]]
+            iid = self.gdyn.insert("", "end", values=("%s > %s : %d" % (d["owner"], sc["name"], d["line"]), "%s(%s)" % (d["call"], d["expr"])))
+            self.gdyn.rows[iid] = (d["script"], d["line"])
+
+    def _gap_current(self):
+        sel = self.gtree.selection()
+        return self.gap_rows.get(sel[0]) if sel else None
+
+    def on_gap_select(self, _e=None):
+        g = self._gap_current()
+        self.gsites.delete(*self.gsites.get_children()); self.gsites.rows = {}
+        if not g:
+            return
+        w = gap_what(g, 20)
+        self.gap_info.config(text="%s: %s\n%s%s\nHow to get it: %s" % (pretty(g["type"]), g["name"], "\n".join("- " + r for r in g["reasons"]),
+                                                                   ("\n- What the scripts use: " + w) if w else "", g["how"]))
+        for x in g["sites"]:
+            sc = self.model.scripts[x["script"]] if x["script"] is not None else None
+            iid = self.gsites.insert("", "end", values=("%s: %s" % (pretty(x["src"][0]), x["src"][1]),
+                                                       ("%s : %d%s" % (sc["name"], x["line"], " (%s)" % x["detail"] if x["detail"] else "")) if sc else (x["detail"] or "config")))
+            self.gsites.rows[iid] = (x["script"], x["line"])
+
+    def on_gap_row(self, t):
+        sel = t.selection()
+        script, line = t.rows.get(sel[0], (None, 0)) if sel else (None, 0)
+        if script is not None:
+            self.show_script(script, line)
+
+    def gap_to_deps(self):
+        g = self._gap_current()
+        if g and g["key"] in self.model.nodes:
+            self.nb.select(self.tab_dep); self.select_dep(g["key"])
+        else:
+            self.status.set("Select an object that is a node in the dependency graph (LOV types are not).")
+
+    def gap_copy_query(self):
+        if not self.model:
+            return
+        g = self._gap_current()
+        rows = [x for x in self._gap_filtered() if x["origin"] != "standard" and not x["near"] and x["type"] != "LOV_TYPE"]
+        ty = g["type"] if g and g["type"] != "LOV_TYPE" else None
+        names = [x["name"] for x in rows if ty is None or x["type"] == ty]
+        if not names:
+            self.status.set("Nothing to copy (LOV types, likely-standard objects and probable typos are left out)."); return
+        self.root.clipboard_clear(); self.root.clipboard_append(gap_query(names))
+        self.status.set("Copied a Siebel Tools query for %d %s name(s). Paste it into the Name column in query mode." % (
+            len(names), pretty(ty) if ty else "object"))
+
+    def gap_export(self):
+        if not self.model:
+            messagebox.showinfo("Nothing to export", "Open a SIF file first."); return
+        p = filedialog.asksaveasfilename(defaultextension=".md", initialfile="missing_objects",
+                                         filetypes=[("Markdown / text", "*.md"), ("CSV (Excel)", "*.csv"), ("JSON", "*.json")])
+        if p:
+            write_gaps(self.model, p, self.path); self.status.set("Missing-object list saved: %s" % p)
 
     # ---- search tab ----
     def _search_tab(self):
@@ -3302,6 +3781,21 @@ def main():
         i = sys.argv.index("--bundle")
         if i + 1 < len(sys.argv) and not sys.argv[i + 1].startswith("--") and sys.argv[i + 1] in args:
             args.remove(sys.argv[i + 1])
+    if "--gaps" in sys.argv:
+        i = sys.argv.index("--gaps")
+        nxt = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+        outp = nxt if nxt.lower().endswith((".csv", ".json", ".md", ".txt")) else ""
+        if outp and outp in args:
+            args.remove(outp)
+        if not args:
+            sys.exit("usage: sif_analyzer.py file.sif --gaps [report.csv|.md|.json]")
+        m = Model(load_xml(args[0]), fmt="--raw" not in sys.argv)
+        if outp:
+            write_gaps(m, outp, args[0])
+            print("Missing-object list written to %s (%d objects, %d dynamic references)" % (outp, len(m.gaps), len(m.dynamic)))
+        else:
+            print(gap_request_text(m, args[0]))
+        return
     if "--cli" in sys.argv:
         if not args:
             sys.exit("usage: sif_analyzer.py file.sif --cli")
