@@ -13,7 +13,6 @@ Build exe:  pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyz
 """
 import bisect
 import codecs
-import colorsys
 import csv
 import difflib
 import html
@@ -41,16 +40,6 @@ try:
 except ImportError:  # headless environment (--cli still works)
     tk = None
 
-if tk is not None:
-    # ttk.Treeview cannot list its tags, so remember what was configured. The theme switcher re-tones them.
-    _tv_tag_configure = ttk.Treeview.tag_configure
-
-    def _tv_tag_configure_rec(self, tagname, option=None, **kw):
-        if kw:
-            self.__dict__.setdefault("_sif_tags", {}).setdefault(tagname, {}).update(kw)
-        return _tv_tag_configure(self, tagname, option, **kw)
-    ttk.Treeview.tag_configure = _tv_tag_configure_rec
-
 SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
 SEV_BG = {"HIGH": "#fde2e2", "MEDIUM": "#ffedd5", "LOW": "#e0f2fe"}
 SEV_FG = {"HIGH": "#b91c1c", "MEDIUM": "#c2410c", "LOW": "#0369a1"}
@@ -58,25 +47,6 @@ SEV_BG2 = {"HIGH": "#fecaca", "MEDIUM": "#fed7aa", "LOW": "#bae6fd"}   # code-vi
 SEV_SOLID = {"HIGH": "#dc2626", "MEDIUM": "#ea580c", "LOW": "#0284c7"}  # gutter markers
 TYPE_COLORS = {"BUSINESS_SERVICE": "#dbeafe", "BUSINESS_COMPONENT": "#dcfce7", "BUSINESS_OBJECT": "#fef9c3",
                "APPLET": "#fae8ff", "WORKFLOW_PROCESS": "#ffe4e6", "VIEW": "#e0e7ff"}
-
-
-# Dark palette. Every other colour in the app is derived from its light value by dark_color().
-DARK = dict(bg="#1f2023", bg2="#2a2c30", field="#1c1c1c", fg="#e5e7eb", muted="#9ca3af", border="#3b3f45",
-            btn="#34373d", btn_hover="#40444b", btn_active="#4b5058", sel="#2f5fb3", sel_off="#34476b",
-            selfg="#ffffff", trough="#17181a", accent="#60a5fa")
-
-
-def dark_color(rgb, kind):
-    """Re-tone a light-theme colour for a dark background. kind: 'bg' (fills) or 'fg' (text/lines)."""
-    h, l, s = colorsys.rgb_to_hls(*(v / 255.0 for v in rgb))
-    grey = s < 0.15
-    if kind == "bg":
-        l2 = 0.11 + (1 - l) * 0.6 if grey else 0.13 + (1 - l) * 0.5
-        s = s if grey else s * 0.6
-    else:
-        l2 = min(max(1 - l, 0.68 if grey else 0.66), 0.92)
-    r, g, b = colorsys.hls_to_rgb(h, l2, s)
-    return "#%02x%02x%02x" % (round(r * 255), round(g * 255), round(b * 255))
 
 
 # --------------------------------------------------------------------------
@@ -148,12 +118,39 @@ def find_functions(masked):
     return out
 
 
+_RX_OBJ_ASSIGN = r"\b(\w+)\s*=\s*[^;=]*?\.\s*(GetBusObject|GetBusComp|GetService|NewPropertySet)\s*\("
+
+
+def _global_vars(nc, mk):
+    """(names of variables declared outside every function, the declarations text)."""
+    if not find_functions(mk):
+        return set(), ""
+    decl = _sections(nc, mk)[1]
+    return set(re.findall(r"\bvar\s+(\w+)", decl)), decl
+
+
+def _is_global(v, seg, gvars):
+    """A variable is global unless the function declares its own local with the same name."""
+    return v in gvars and not re.search(r"\bvar\s+%s\b" % re.escape(v), seg)
+
+
 def analyze_script(code, browser=False):
     """Return list of (severity, rule, function, line, suggestion)."""
     nc, mk = scan(code)
     res = []
     line_of = lambda off: nc.count("\n", 0, off) + 1
     funcs = find_functions(mk) or [("(script)", 0, 0, len(mk) - 1)]
+    gvars, decl = _global_vars(nc, mk)
+    if decl and not browser:
+        # Global objects created in the declarations section and never released anywhere in the script
+        done = set()
+        for m in re.finditer(_RX_OBJ_ASSIGN, decl):
+            v = m.group(1)
+            if v not in done and not re.search(r"\b%s\s*=\s*null\b" % v, nc):
+                done.add(v)
+                res.append(("MEDIUM", "Global object never released", "(declarations)", line_of(m.start()),
+                            "Global '%s' (%s) is created at the top of the script and never set to null anywhere. "
+                            "Release it in the destructor or dispose method, or create it inside the function that uses it." % (v, m.group(2))))
 
     for fname, s, b, e in funcs:
         seg, sm = nc[s:e + 1], mk[s:e + 1]
@@ -171,7 +168,8 @@ def analyze_script(code, browser=False):
                 if v in seen:
                     continue
                 seen.add(v)
-                if not re.search(r"\b%s\s*=\s*null\b" % v, seg):
+                # a global may legitimately be released in another function (e.g. the destructor), so search the whole script
+                if not re.search(r"\b%s\s*=\s*null\b" % v, nc if _is_global(v, seg, gvars) else seg):
                     add("HIGH", "Object not released", m.start(),
                         "'%s' (%s) is never set to null. Release it, ideally in a finally block, "
                         "to avoid memory leaks in the Object Manager." % (v, m.group(2)))
@@ -590,17 +588,36 @@ _RX_FIELD = re.compile(r"\b(\w+)\s*\.\s*(%s)\s*\(\s*[\"']([^\"'\n]+)[\"']" % "|"
 _RX_DYN = re.compile(r"""\.\s*(GetService|GetBusObject|GetBusComp)\s*\(\s*((?![\s"'])[^)\n]{1,80}|["'][^"'\n]*["']\s*\+[^)\n]{0,60})""")
 
 
+def _sections(nc, mk):
+    """Split a script into (name, offset, text) sections: each function, plus '(declarations)' for everything outside
+    the functions (global var statements and other top-level code), with function bodies blanked so line numbers stay valid."""
+    real = find_functions(mk)
+    if not real:
+        return [("(script)", 0, nc)], ""
+    out = list(nc)
+    for _n, s, _b, e in real:
+        for i in range(s, e + 1):
+            if out[i] != "\n":
+                out[i] = " "
+    decl = "".join(out)
+    secs = [(n, s, nc[s:e + 1]) for n, s, _b, e in real]
+    if decl.strip():
+        secs.append(("(declarations)", 0, decl))
+    return secs, decl
+
+
 def extract_refs(code):
     """Return (refs, calls, function_names).
     refs  = [(target_type, target_name, kind, function, line, detail)]
     calls = [(function, called_identifier, line)] candidates for in-object function calls."""
     nc, mk = scan(code)
-    funcs = find_functions(mk) or [("(script)", 0, 0, len(mk) - 1)]
+    secs, decl = _sections(nc, mk)
     refs, calls = [], []
-    for fname, s, b, e in funcs:
-        seg = nc[s:e + 1]
+    gsvc = {m.group(1): m.group(2) for m in _RX_SVC_VAR.finditer(decl)}      # service variables declared at the top of the script
+    for fname, s, seg in secs:
         ln = lambda m, s=s: nc.count("\n", 0, s + m.start()) + 1
-        svc = {m.group(1): m.group(2) for m in _RX_SVC_VAR.finditer(seg)}
+        svc = dict(gsvc)
+        svc.update({m.group(1): m.group(2) for m in _RX_SVC_VAR.finditer(seg)})
         for m in _RX_SVC.finditer(seg):
             refs.append(("BUSINESS_SERVICE", m.group(1), "calls service", fname, ln(m), ""))
         for m in _RX_INVOKE.finditer(seg):
@@ -620,7 +637,7 @@ def extract_refs(code):
             for m in rx.finditer(seg):
                 if m.group(1) not in JS_KEYWORDS:
                     calls.append((fname, m.group(1), ln(m)))
-    return refs, calls, [f[0] for f in funcs]
+    return refs, calls, [f[0] for f in secs if f[0] != "(declarations)"]
 
 
 def extract_usage(code, owner_bc=None):
@@ -630,14 +647,18 @@ def extract_usage(code, owner_bc=None):
     dynamic = [(call, expression, function, line)] object names that are built at run time and cannot be resolved
     owner_bc = name of the BC the script belongs to, so that this.GetFieldValue(...) can be attributed."""
     nc, mk = scan(code)
-    funcs = find_functions(mk) or [("(script)", 0, 0, len(mk) - 1)]
+    secs, decl = _sections(nc, mk)
     out = dict(fields=[], lovs=[], dynamic=[])
-    for fname, s, b, e in funcs:
-        seg = nc[s:e + 1]
+    gnames = {}                                        # BC variables declared at the top of the script
+    for m in _RX_BC_VAR.finditer(decl):
+        gnames.setdefault(m.group(1), set()).add(m.group(2))
+    for fname, s, seg in secs:
         ln = lambda m, s=s: nc.count("\n", 0, s + m.start()) + 1
-        names = {}                                     # variable -> set of BC names it is assigned from
+        local = {}                                     # variable -> set of BC names it is assigned from
         for m in _RX_BC_VAR.finditer(seg):
-            names.setdefault(m.group(1), set()).add(m.group(2))
+            local.setdefault(m.group(1), set()).add(m.group(2))
+        names = {k: set(v) for k, v in gnames.items()}
+        names.update(local)                            # a local assignment shadows the global one
         if owner_bc:
             names.setdefault("this", set()).add(owner_bc)
         for m in _RX_FIELD.finditer(seg):
@@ -777,11 +798,14 @@ def _fx_unused(seg):
 def _fx_release(code):
     nc, mk = scan(code)
     n = 0
+    gvars, _d = _global_vars(nc, mk)
     for _n, s, b, e in reversed(find_functions(mk)):
         seg, sm = nc[s:e + 1], mk[s:e + 1]
         names = []
         for m in re.finditer(r"\b(\w+)\s*=\s*[^;=]*?\.\s*(?:GetBusObject|GetBusComp|GetService|NewPropertySet)\s*\(", seg):
             v = m.group(1)
+            if _is_global(v, seg, gvars):                  # never null a global at the end of one function: others may still use it
+                continue
             if v not in names and not re.search(r"\b%s\s*=\s*null\b" % v, seg):
                 names.append(v)
         if not names:
@@ -999,6 +1023,14 @@ def explain_finding(model, f):
         out += ["", "AUTO-FIX: not available (needs a human decision)"]
     return "\n".join(out)
 
+
+RULE_HELP["Global object never released"] = dict(
+    why="An object created in the declarations section (outside any function) lives as long as the script object does. If nothing ever sets it to null, "
+        "its memory and database cursor stay allocated for the whole session.",
+    fix="Release it in the destructor or dispose method (Service_Destructor, BusComp_Close, WebApplet_Unload), or, if only one function needs it, "
+        "create it inside that function and release it in a finally block. This rule has no automatic fix, because a global may be shared by several functions.",
+    before='var gSvc = TheApplication().GetService("X");\n\nfunction Service_PreInvokeMethod(...) { gSvc.InvokeMethod(...); }',
+    after='var gSvc = TheApplication().GetService("X");\n\nfunction Service_Destructor() { gSvc = null; }')
 
 RULE_HELP["Field not found on business component"] = dict(
     why="Script calls GetFieldValue, SetFieldValue, ActivateField or SetSearchSpec with a field name that the business component in this SIF does not define. "
@@ -2356,8 +2388,6 @@ class App:
         self.ai_cfg, self._ai_confirmed = load_ai_config(), set()
         self.iid_of, self.dep_cur, self.search_rx, self.srows, self.dep_keys, self.dep_iid, self._cw = {}, None, None, {}, {}, {}, 0
         self.fmt_var = tk.BooleanVar(value=True)
-        self.dark = tk.BooleanVar(value=self.ai_cfg.get("theme", "dark") == "dark")
-        self.gutter = None
         root.title("Siebel SIF Analyzer")
         root.geometry("%dx%d" % (self.px(1300), self.px(780))); root.minsize(self.px(950), self.px(520))
 
@@ -2372,175 +2402,12 @@ class App:
         st.configure("Treeview", rowheight=self.px(22))
 
         self._toolbar(); self._body(); self._statusbar()
-        self._init_theme()
         root.bind("<Control-o>", lambda e: self.open_file())
         root.bind("<Control-f>", self.focus_search)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def px(self, n):
         return int(n * self.sc)
-
-    # ---- theme ----
-    def _rgb(self, color):
-        c = str(color).strip()
-        try:
-            if c.startswith("#") and len(c) == 4:
-                c = "#" + "".join(ch * 2 for ch in c[1:])
-            if c.startswith("#") and len(c) == 7:
-                return tuple(int(c[i:i + 2], 16) for i in (1, 3, 5))
-            return tuple(v // 257 for v in self.root.winfo_rgb(c))
-        except (ValueError, tk.TclError):
-            return None
-
-    def tc(self, color, kind="fg"):
-        """Theme-aware colour: unchanged in light mode, re-toned for dark mode."""
-        if not color or not self.dark.get():
-            return color
-        rgb = self._rgb(color)
-        return color if rgb is None else dark_color(rgb, kind)
-
-    def _init_theme(self):
-        D, st = DARK, ttk.Style()
-        flat = lambda bg: dict(background=bg, lightcolor=bg, darkcolor=bg)
-        if "sifdark" not in st.theme_names():
-            st.theme_create("sifdark", parent="clam", settings={
-                ".": {"configure": dict(background=D["bg"], foreground=D["fg"], fieldbackground=D["field"], troughcolor=D["trough"],
-                                        bordercolor=D["border"], darkcolor=D["bg"], lightcolor=D["bg"], selectbackground=D["sel"],
-                                        selectforeground=D["selfg"], insertcolor=D["fg"], focuscolor=D["bg"]),
-                      "map": {"foreground": [("disabled", D["muted"])]}},
-                "TButton": {"configure": dict(foreground=D["fg"], bordercolor=D["border"], **flat(D["btn"])),
-                            "map": {"background": [("pressed", D["btn_active"]), ("active", D["btn_hover"])],
-                                    "lightcolor": [("pressed", D["btn_active"]), ("active", D["btn_hover"])],
-                                    "darkcolor": [("pressed", D["btn_active"]), ("active", D["btn_hover"])]}},
-                "TEntry": {"configure": dict(fieldbackground=D["field"], foreground=D["fg"], insertcolor=D["fg"],
-                                             bordercolor=D["border"], lightcolor=D["border"], darkcolor=D["border"]),
-                           "map": {"fieldbackground": [("disabled", D["bg"])]}},
-                "TCombobox": {"configure": dict(fieldbackground=D["field"], foreground=D["fg"], arrowcolor=D["fg"], insertcolor=D["fg"],
-                                                bordercolor=D["border"], **flat(D["btn"])),
-                              "map": {"fieldbackground": [("readonly", D["field"]), ("disabled", D["bg"])],
-                                      "foreground": [("readonly", D["fg"]), ("disabled", D["muted"])],
-                                      "selectbackground": [("readonly", D["field"])], "selectforeground": [("readonly", D["fg"])],
-                                      "background": [("active", D["btn_hover"]), ("pressed", D["btn_active"])]}},
-                "Treeview": {"configure": dict(background=D["field"], fieldbackground=D["field"], foreground=D["fg"],
-                                               bordercolor=D["border"], lightcolor=D["field"], darkcolor=D["field"],
-                                               rowheight=self.px(22)),
-                             "map": {"background": [("selected", D["sel"])], "foreground": [("selected", D["selfg"])]}},
-                "Treeview.Heading": {"configure": dict(foreground=D["fg"], bordercolor=D["border"], **flat(D["bg2"])),
-                                     "map": {"background": [("active", D["btn_hover"])]}},
-                "TNotebook": {"configure": dict(background=D["bg"], bordercolor=D["border"], lightcolor=D["bg"], darkcolor=D["bg"])},
-                "TNotebook.Tab": {"configure": dict(foreground=D["muted"], bordercolor=D["border"], **flat(D["bg2"])),
-                                  "map": {"background": [("selected", D["bg"]), ("active", D["btn_hover"])],
-                                          "lightcolor": [("selected", D["bg"])], "darkcolor": [("selected", D["bg"])],
-                                          "foreground": [("selected", D["fg"])]}},
-                "TScrollbar": {"configure": dict(troughcolor=D["trough"], bordercolor=D["bg"], arrowcolor=D["fg"], **flat(D["btn"])),
-                               "map": {"background": [("pressed", D["btn_active"]), ("active", D["btn_hover"])]}},
-                "TCheckbutton": {"configure": dict(background=D["bg"], foreground=D["fg"], indicatorbackground=D["field"],
-                                                   indicatorforeground=D["fg"], upperbordercolor=D["border"], lowerbordercolor=D["border"]),
-                                 "map": {"background": [("active", D["bg"])], "indicatorbackground": [("pressed", D["field"])]}},
-                "TRadiobutton": {"configure": dict(background=D["bg"], foreground=D["fg"], indicatorbackground=D["field"],
-                                                   indicatorforeground=D["fg"], upperbordercolor=D["border"], lowerbordercolor=D["border"]),
-                                 "map": {"background": [("active", D["bg"])], "indicatorbackground": [("pressed", D["field"])]}},
-                "TLabelframe": {"configure": dict(background=D["bg"], bordercolor=D["border"], lightcolor=D["border"], darkcolor=D["border"])},
-                "TLabelframe.Label": {"configure": dict(background=D["bg"], foreground=D["fg"])},
-                "TPanedwindow": {"configure": dict(background=D["bg"])},
-                "TProgressbar": {"configure": dict(troughcolor=D["trough"], bordercolor=D["border"], **flat(D["accent"]))},
-                "TSeparator": {"configure": dict(background=D["border"])},
-            })
-        self.apply_theme()
-
-    def toggle_theme(self):
-        self.apply_theme()
-        self.ai_cfg["theme"] = "dark" if self.dark.get() else "light"
-        save_ai_config(self.ai_cfg)
-
-    def apply_theme(self, top=None):
-        """Switch ttk theme and re-tone every classic Tk widget. With `top`, only that popup window is themed."""
-        dark = self.dark.get()
-        if top is None:
-            ttk.Style().theme_use("sifdark" if dark else "clam")
-            lb = dict(background=DARK["field"], foreground=DARK["fg"], selectBackground=DARK["sel"], selectForeground=DARK["selfg"]) if dark \
-                else dict(background="white", foreground="black", selectBackground="#3399ff", selectForeground="white")
-            for k, v in lb.items():
-                self.root.option_add("*TCombobox*Listbox." + k, v)
-            top = self.root
-        self._theme_tree(top)
-        self._titlebar(top, dark)
-        if top is self.root and self.model and self.dep_cur:
-            self.draw_graph(self.dep_cur)
-
-    def _tc_opt(self, w, opt, kind, dark_value=None):
-        orig = w.__dict__.setdefault("_sif_orig", {})
-        if opt not in orig:
-            try:
-                orig[opt] = str(w.cget(opt))
-            except tk.TclError:
-                return
-        val = (dark_value or self.tc(orig[opt], kind)) if self.dark.get() else orig[opt]
-        try:
-            w.configure(**{opt: val})
-        except tk.TclError:
-            pass
-
-    def _theme_tree(self, w):
-        cls, D = w.winfo_class(), DARK
-        try:
-            if cls in ("Tk", "Toplevel"):
-                self._tc_opt(w, "bg", "bg", D["bg"])
-            elif cls == "Canvas":
-                self._tc_opt(w, "bg", "bg")
-                self._tc_opt(w, "highlightbackground", "bg", D["border"])
-            elif cls == "Menu":
-                for opt, dv in (("bg", D["bg2"]), ("fg", D["fg"]), ("activebackground", D["sel"]), ("activeforeground", D["selfg"])):
-                    self._tc_opt(w, opt, "bg", dv)
-            elif cls == "Text":
-                self._tc_opt(w, "bg", "bg", D["bg2"] if w is self.gutter else None)
-                self._tc_opt(w, "fg", "fg")
-                self._tc_opt(w, "highlightbackground", "bg", D["border"])
-                self._tc_opt(w, "highlightcolor", "fg", D["accent"])
-                self._tc_opt(w, "insertbackground", "fg", D["fg"])
-                self._tc_opt(w, "selectbackground", "bg", D["sel"])
-                self._tc_opt(w, "selectforeground", "fg", D["selfg"])
-                self._tc_opt(w, "inactiveselectbackground", "bg", D["sel_off"])
-                orig = w.__dict__.setdefault("_sif_tag_orig", {})
-                for tag in w.tag_names():
-                    if tag == "sel":
-                        continue
-                    for opt, kind in (("foreground", "fg"), ("background", "bg")):
-                        key = (tag, opt)
-                        if key not in orig:
-                            orig[key] = str(w.tag_cget(tag, opt))
-                        if orig[key]:
-                            w.tag_configure(tag, **{opt: self.tc(orig[key], kind)})
-            elif cls == "Treeview":
-                for tag, kw in w.__dict__.get("_sif_tags", {}).items():
-                    new = {k: (self.tc(v, "bg" if k == "background" else "fg") if k in ("background", "foreground") else v)
-                           for k, v in kw.items()}
-                    _tv_tag_configure(w, tag, **new)
-            elif cls == "TLabel":
-                orig = w.__dict__.setdefault("_sif_orig", {})
-                if "foreground" not in orig:
-                    orig["foreground"] = str(w.cget("foreground"))
-                if orig["foreground"]:
-                    w.configure(foreground=self.tc(orig["foreground"], "fg"))
-        except tk.TclError:
-            pass
-        for ch in w.winfo_children():
-            self._theme_tree(ch)
-
-    def _titlebar(self, win, dark):
-        """Best effort dark title bar on Windows 10/11 (other platforms keep the system title bar)."""
-        if sys.platform != "win32" or win.winfo_class() not in ("Tk", "Toplevel"):
-            return
-        try:
-            import ctypes
-            win.update_idletasks()
-            hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
-            v = ctypes.c_int(1 if dark else 0)
-            for attr in (20, 19):
-                if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v)) == 0:
-                    break
-        except Exception:  # noqa
-            pass
 
     # ---- layout ----
     def _toolbar(self):
@@ -2551,7 +2418,6 @@ class App:
         self.file_lbl = ttk.Label(bar, text="No file loaded", foreground="#555")
         self.file_lbl.pack(side="left", padx=10)
         ttk.Checkbutton(bar, text="Format code", variable=self.fmt_var, command=self.reanalyze).pack(side="left", padx=8)
-        ttk.Checkbutton(bar, text="Dark mode", variable=self.dark, command=self.toggle_theme).pack(side="left", padx=8)
         self.sev_var, self.q_var = tk.StringVar(value="All"), tk.StringVar()
         cb = ttk.Combobox(bar, textvariable=self.sev_var, values=["All", "HIGH", "MEDIUM", "LOW"], width=9, state="readonly")
         cb.pack(side="right"); ttk.Label(bar, text="Severity:").pack(side="right", padx=4)
@@ -3116,25 +2982,24 @@ class App:
         xl, xc, xr = self.px(14), (W - bw) // 2, W - bw - self.px(14)
         cy = top + (H - top) // 2
         f_norm, f_bold, f_small = ("TkDefaultFont", 9), ("TkDefaultFont", 9, "bold"), ("TkDefaultFont", 8)
-        T = self.tc
-        c.create_text(xl, self.px(10), anchor="w", text="USED BY", fill=T("#6b7280"), font=("TkDefaultFont", 8, "bold"))
-        c.create_text(xr + bw, self.px(10), anchor="e", text="USES", fill=T("#6b7280"), font=("TkDefaultFont", 8, "bold"))
+        c.create_text(xl, self.px(10), anchor="w", text="USED BY", fill="#6b7280", font=("TkDefaultFont", 8, "bold"))
+        c.create_text(xr + bw, self.px(10), anchor="e", text="USES", fill="#6b7280", font=("TkDefaultFont", 8, "bold"))
 
         def box(k, x, y, tag, center=False):
             nd = m.nodes[k]
-            c.create_rectangle(x, y, x + bw, y + bh, fill=T(TYPE_COLORS.get(k[0], "#f3f4f6") if nd["defined"] else "#f3f4f6", "bg"),
-                               outline=T("#1d4ed8" if center else "#6b7280"), width=3 if center else 1,
+            c.create_rectangle(x, y, x + bw, y + bh, fill=TYPE_COLORS.get(k[0], "#f3f4f6") if nd["defined"] else "#f3f4f6",
+                               outline="#1d4ed8" if center else "#6b7280", width=3 if center else 1,
                                dash=() if nd["defined"] else (4, 3), tags=(tag,))
             lim = max(12, bw // self.px(7))
             name = k[1] if len(k[1]) <= lim else k[1][:lim - 1] + "..."
             c.create_text(x + bw // 2, y + bh // 2, text="%s\n%s" % (pretty(k[0]), name), font=f_bold if center else f_norm,
-                          tags=(tag,), justify="center", fill=T("#000000"))
+                          tags=(tag,), justify="center")
 
         def arrow(x1, y1, x2, y2, kinds):
-            c.create_line(x1, y1, x2, y2, arrow="last", fill=T("#4b5563"), width=1.5)
+            c.create_line(x1, y1, x2, y2, arrow="last", fill="#4b5563", width=1.5)
             uk = sorted(set(kinds))
             c.create_text((x1 + x2) // 2, (y1 + y2) // 2 - self.px(7), text=short_kind(uk[0]) + (" +%d" % (len(uk) - 1) if len(uk) > 1 else ""),
-                          fill=T("#6b7280"), font=f_small)
+                          fill="#6b7280", font=f_small)
 
         def column(items, x, side):
             n = min(len(items), cap)
@@ -3151,7 +3016,7 @@ class App:
                 c.tag_bind(tag, "<Enter>", lambda e: c.configure(cursor="hand2"))
                 c.tag_bind(tag, "<Leave>", lambda e: c.configure(cursor=""))
             if len(items) > cap:
-                c.create_text(x + bw // 2, y0 + n * (bh + gap) + bh // 2, fill=T("#6b7280"), font=f_small,
+                c.create_text(x + bw // 2, y0 + n * (bh + gap) + bh // 2, fill="#6b7280", font=f_small,
                               text="+ %d more (see the lists below)" % (len(items) - cap))
         column(ins, xl, "i")
         column(outs, xr, "o")
@@ -3912,7 +3777,6 @@ class App:
                 else "hdr" if line.startswith(("@@", "+++", "---")) else ""
             txt.insert("end", line + "\n", tag)
         txt.configure(state="disabled")
-        self.apply_theme(win)
 
     def ctx_ai(self):
         node = self.ctx_node
@@ -3960,7 +3824,6 @@ class App:
         bar = ttk.Frame(win, padding=10); bar.pack(fill="x")
         ttk.Button(bar, text="Choose folder and export", command=go).pack(side="left")
         ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="left", padx=8)
-        self.apply_theme(win)
 
     # ---- export ----
     def export(self):
