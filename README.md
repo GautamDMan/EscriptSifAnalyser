@@ -27,6 +27,7 @@ python sif_analyzer.py my_file.sif --raw   # start with code formatting turned o
 ## Building the executable
 
 On Windows, double-click `build_exe.bat`. The result is `dist\SiebelSIFAnalyzer.exe`.
+Generated `build/` and `dist/` folders are excluded from Git; rebuild them locally as needed.
 
 On macOS or Linux, run the equivalent command (the executable is built for the OS you build on):
 

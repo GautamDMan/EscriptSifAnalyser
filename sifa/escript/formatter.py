@@ -1,5 +1,6 @@
 """Token-based eScript formatter."""
 import re
+from functools import lru_cache
 
 
 # eScript formatter (dependency-free, token based)
@@ -34,7 +35,8 @@ _TOKEN_RE = re.compile(r"""
 _REGEX_RE = re.compile(r"/(?![*/])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*")
 
 
-def tokenize(code):
+@lru_cache(maxsize=64)
+def _tokenize(code):
     """Return [(kind, text, newlines_before, offset)]. Whitespace is dropped."""
     toks, pos, nl = [], 0, 0
     while pos < len(code):
@@ -49,7 +51,11 @@ def tokenize(code):
                 if rm:
                     kind, text = "str", rm.group()
         toks.append((kind, text, nl, pos)); nl = 0; pos += len(text)
-    return toks
+    return tuple(toks)
+
+
+def tokenize(code):
+    return list(_tokenize(code))
 
 
 class _Fmt:
@@ -240,10 +246,12 @@ def format_escript(code, indent="    "):
     return "\n".join(f.out)
 
 
+@lru_cache(maxsize=64)
 def _sig(code):
     return [re.sub(r"\s+", "", t[1]) for t in tokenize(code)]
 
 
+@lru_cache(maxsize=64)
 def try_format(code):
     """Return (code, formatted_ok). Falls back to the original if the token stream would change."""
     try:

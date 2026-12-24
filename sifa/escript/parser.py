@@ -1,7 +1,9 @@
 """Low-level eScript scanning: strip comments/strings, find functions."""
 import re
+from functools import lru_cache
 
 
+@lru_cache(maxsize=64)
 def scan(code):
     """Return (no_comments, masked). Both keep original length and newlines.
     masked additionally blanks string contents so braces in strings are safe."""
@@ -54,7 +56,8 @@ def match(text, i, open_c, close_c):
     return len(text) - 1
 
 
-def find_functions(masked):
+@lru_cache(maxsize=64)
+def _find_functions(masked):
     out, last_end = [], -1
     for m in re.finditer(r"\bfunction\s+(\w+)\s*\(", masked):
         if m.start() < last_end:
@@ -65,4 +68,8 @@ def find_functions(masked):
         e = match(masked, b, "{", "}")
         out.append((m.group(1), m.start(), b, e))
         last_end = e
-    return out
+    return tuple(out)
+
+
+def find_functions(masked):
+    return list(_find_functions(masked))

@@ -20,6 +20,15 @@ def _braceless(prev):
     return bool(re.match(r"^(?:\}\s*)?(?:if|for|while)\b.*\)$", p) or re.match(r"^(?:\}\s*)?else(?:\s+if\b.*\))?$", p) or p == "do")
 
 
+def _inline_control(line):
+    """True if a statement shares its line with inline if/else/for/while/switch/case control flow."""
+    p = line.strip()
+    return bool(re.match(
+        r"(?:^(?:\}\s*)?(?:if|else|for|while|do|switch|case)\b|.*[;{}]\s*(?:if|else|for|while|do|switch|case)\b)",
+        p,
+    ))
+
+
 def _prev_code(rows, i):
     for j in range(i - 1, -1, -1):
         if rows[j][1].strip():
@@ -84,12 +93,15 @@ def _fx_activate(seg):
         if v == "this":
             continue
         qi = next((i for i, r in enumerate(seg) if re.search(r"\b%s\s*\.\s*ExecuteQuery\s*\(" % v, r[1])), None)
-        if qi is None:
+        if qi is None or _inline_control(seg[qi][1]):
             continue
         pat = r"""^\s*%s\s*\.\s*ActivateField\s*\(\s*(["'])[^"']*\1\s*\)\s*;\s*$""" % v
-        late = [i for i in range(qi + 1, len(seg)) if re.match(pat, seg[i][1]) and not _braceless(_prev_code(seg, i))]
+        late = [i for i in range(qi + 1, len(seg))
+                if re.match(pat, seg[i][1])
+                and not _braceless(_prev_code(seg, i))
+                and not _inline_control(seg[i][1])]
         first = next((i for i, r in enumerate(seg) if re.search(r"\b%s\s*\.\s*%s\b" % (v, _QRY), r[1])), None)
-        if not late or first is None or _braceless(_prev_code(seg, first)):
+        if not late or first is None or _braceless(_prev_code(seg, first)) or _inline_control(seg[first][1]):
             continue
         existing = {r[1].strip() for r in seg[:qi]}
         moved = [seg[i][1].strip() for i in late]
@@ -109,7 +121,7 @@ def _fx_clear(seg):
         if v == "this" or re.search(r"\b%s\s*\.\s*ClearToQuery\s*\(" % v, text):
             continue
         ins = next((i for i, r in enumerate(seg) if re.search(r"\b%s\s*\.\s*%s\b" % (v, _QRY), r[1])), None)
-        if ins is None or _braceless(_prev_code(seg, ins)):
+        if ins is None or _braceless(_prev_code(seg, ins)) or _inline_control(seg[ins][1]):
             continue
         stmt = "%s.ClearToQuery();" % v
         seg.insert(ins, [_indent(seg[ins][0]) + stmt, stmt]); n += 1
