@@ -2,13 +2,21 @@
 
 A desktop tool that opens a Siebel Archive (`.sif`) file, shows the object skeleton, and runs static analysis on the embedded eScript to suggest optimizations.
 
-## Files
+## Project layout
 
-| File | Purpose |
+| Path | Purpose |
 |------|---------|
-| `sif_analyzer.py` | The application (Tkinter UI + analysis engine, no third-party dependencies) |
+| `sif_analyzer.py` | Entry point |
+| `sifa/` | The application package (no third-party dependencies) |
+| `sifa/sif/` | Load SIF files and export fixed ones |
+| `sifa/escript/` | eScript parsing and formatting |
+| `sifa/analysis/` | Rules, auto-fixes, metrics, dependencies and `(declarations)` scope |
+| `sifa/model/` | In-memory model, dependency graph and missing objects |
+| `sifa/reports/` | HTML/CSV reports, graph export and AI bundle |
+| `sifa/ai/` | AI providers, prompts and code validation |
+| `sifa/ui/` | Tkinter interface |
+| `tests/` | Unit tests |
 | `build_exe.bat` | Builds a standalone Windows executable with PyInstaller |
-| `sample_test.sif` | Small sample SIF with deliberate issues, for trying the tool |
 
 ## Requirements
 
@@ -22,6 +30,13 @@ python sif_analyzer.py                # opens the UI
 python sif_analyzer.py my_file.sif    # opens the UI and loads the file
 python sif_analyzer.py my_file.sif --cli   # headless: prints findings to the console
 python sif_analyzer.py my_file.sif --raw   # start with code formatting turned off (also works with --cli)
+python sif_analyzer.py my_file.sif --gaps [report.csv|.md|.json]   # list objects you still need to export
+```
+
+## Running the tests
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
 ## Building the executable
@@ -39,7 +54,7 @@ pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
 ## Using the app
 
 1. Click **Open SIF file...** (or press `Ctrl+O`) and choose a `.sif` file.
-2. Browse the **Skeleton** on the left. Each node shows its issue count, colored by worst severity. Selecting a script node opens it in the Script tab.
+2. Browse the **Skeleton** on the left. Each node shows its issue count, colored by worst severity. Drag the divider to resize the panel; use the horizontal scrollbar to read long names. Selecting a script node opens it in the Script tab.
 3. Use the tabs on the right:
    - **Summary**: totals by severity, top rules, most affected objects, largest scripts.
    - **Findings**: sortable table. Filter by severity or free text. Select a row to read the full guidance (what was found, why it matters, how to fix it, a before/after example and whether an auto-fix exists); double-click to jump to the code. The split between the table and the guidance can be dragged.
@@ -47,6 +62,7 @@ pyinstaller --onefile --windowed --name SiebelSIFAnalyzer sif_analyzer.py
    - **Fixes**: automatic fixes with diff preview and export (see below).
    - **Metrics**: complexity and maintainability for every function (see below).
    - **Dependencies**: call graph and dependency explorer (see below).
+   - **Missing objects**: objects the scripts or configuration refer to that are not in the SIF. You can hide likely-standard ones, copy a Siebel Tools query or export the list.
    - **Search**: global search across all scripts and object names/attributes (see below).
    - **Script**: formatted eScript with syntax colouring and line numbers. Lines with findings are highlighted by severity (red = High, orange = Medium, blue = Low), with a matching coloured marker in the line-number gutter. An **issue list** below the code lets you jump to each problem line; clicking any line shows its suggestions.
    - **Details**: attributes and child counts of the selected skeleton node.
@@ -131,6 +147,18 @@ Safety rules the fixer follows:
 
 Items that need a human decision (leading wildcards, queries in loops, hard-coded IDs or credentials, complexity, circular dependencies) are explained in the Findings tab but not auto-fixed.
 
+## Variables in `(declarations)`
+
+Variables in an object's `(declarations)` section are shared by the other scripts on that object. Server and browser scripts are handled separately.
+
+- A declared variable counts as used if any script on the object refers to it.
+- One that no script uses is reported as **Unused declaration**. Auto-fix never removes it.
+- A shared object that a function does not release is reported as **Shared object not released** (Low) and is not set to `null` automatically.
+- A local variable or parameter with the same name follows the normal rules.
+- AI prompts list the shared names, and validation rejects an AI rewrite that removes a declaration.
+
+Sharing is tracked within one object only. Application-level declarations used by scripts on other objects are not resolved.
+
 ## Metrics tab (complexity and maintainability)
 
 One row per function, sortable by any column, filterable by text and grade. Double-click a row to open the function.
@@ -208,6 +236,7 @@ Important points:
 | Low | Concatenated search spec | Unescaped quotes can break or inject into queries |
 | Low | Debug trace left in code | Remove `Trace`/`TraceOn` in production |
 | Low | Repeated `TheApplication()` calls | Cache in a local variable |
+| Low | Shared object not released | A `(declarations)` object may be kept on purpose; review it |
 
 ### Server and browser scripts
 
@@ -219,6 +248,7 @@ Important points:
 | Medium | Very large script (over 500 lines) |
 | Low | No error handling (no `try`) |
 | Low | Unused variable |
+| Low | Unused declaration |
 | Low | Empty function |
 | Low | Commented-out code |
 
@@ -242,6 +272,7 @@ Important points:
 |----------|------|
 | Medium | Heavily scripted object (more than 15 scripts): consider declarative alternatives such as calculated fields, user properties, run-time events or workflows |
 | Medium | Circular service dependency (Business Services that call each other in a cycle) |
+| Medium | Field not found on business component (when the component is in the SIF) |
 
 ## Display / blurry text
 
@@ -257,7 +288,7 @@ On Windows the app declares itself DPI-aware at start-up and scales its window, 
 ## Limitations
 
 - The checks are regex and heuristic based, not a full eScript parser. Expect some false positives and misses, for example an object released in a different method. Treat findings as review prompts.
-- The parser assumes the standard SIF layout with scripts in a `SCRIPT` attribute. If you see "0 scripts" for a file that has scripts, the export uses a different structure and the extraction logic (`script_of` in `sif_analyzer.py`) needs adjusting.
+- The parser assumes the standard SIF layout with scripts in a `SCRIPT` attribute. If you see "0 scripts" for a file that has scripts, the export uses a different structure and the extraction logic (`script_of` in `sifa/sif/loader.py`) needs adjusting.
 - Very large SIFs are parsed in a background thread, but filling the skeleton tree can still take a while.
 - Drag and drop is not supported; use the Open button.
 - Auto-fixes rely on the formatter's layout (one statement per line). A script the formatter cannot process safely is shown as "could not format" and gets no auto-fixes.
@@ -266,4 +297,4 @@ On Windows the app declares itself DPI-aware at start-up and scales its window, 
 
 ## Adding or tuning rules
 
-All rules live in `analyze_script()` in `sif_analyzer.py`. Each rule calls `add(severity, rule_name, offset, suggestion)` inside the per-function loop. To add a rule, add a regex check in the relevant block (server-only, generic, or browser-only) and call `add(...)`. Severity must be `"HIGH"`, `"MEDIUM"` or `"LOW"`.
+Script rules live in `analyze_script()` in `sifa/analysis/rules.py`, and their guidance text in `sifa/analysis/rule_help.py`. Each rule calls `add(severity, rule_name, offset, suggestion)` inside the per-function loop. To add a rule, add a regex check in the relevant block (server-only, generic, or browser-only) and call `add(...)`. Severity must be `"HIGH"`, `"MEDIUM"` or `"LOW"`.
