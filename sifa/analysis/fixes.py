@@ -2,6 +2,7 @@
 import difflib
 import re
 
+from .scope import local_names
 from ..escript.formatter import format_escript
 from ..escript.parser import find_functions, scan
 
@@ -141,15 +142,16 @@ def _fx_unused(seg):
     return n
 
 
-def _fx_release(code):
+def _fx_release(code, shared=frozenset()):
     nc, mk = scan(code)
     n = 0
     for _n, s, b, e in reversed(find_functions(mk)):
         seg, sm = nc[s:e + 1], mk[s:e + 1]
         names = []
+        keep = shared - local_names(sm)
         for m in re.finditer(r"\b(\w+)\s*=\s*[^;=]*?\.\s*(?:GetBusObject|GetBusComp|GetService|NewPropertySet)\s*\(", seg):
             v = m.group(1)
-            if v not in names and not re.search(r"\b%s\s*=\s*null\b" % v, seg):
+            if v not in keep and v not in names and not re.search(r"\b%s\s*=\s*null\b" % v, seg):
                 names.append(v)
         if not names:
             continue
@@ -183,14 +185,20 @@ RULE_FIXKEY = {"Debug trace left in code": "trace", "ForwardBackward cursor not 
                "Unused variable": "unused", "Object not released": "release"}
 
 
-def plan_fixes(code, browser=False):
+def _run(key, fn, code, shared, is_decl):
+    if key == "unused" and is_decl:          # other scripts may rely on these
+        return code, 0
+    return fn(code, shared) if key == "release" else fn(code)
+
+
+def plan_fixes(code, browser=False, shared=frozenset(), is_decl=False, used_elsewhere=frozenset()):
     """[(key, label, count)] for fixes that would change `code` (expects formatted code)."""
     out = []
     for key, label, fn, server_only in FIXERS:
         if server_only and browser:
             continue
         try:
-            _c, n = fn(code)
+            _c, n = _run(key, fn, code, shared, is_decl)
         except Exception:  # noqa
             continue
         if n:
@@ -198,12 +206,12 @@ def plan_fixes(code, browser=False):
     return out
 
 
-def apply_fixes(code, keys):
+def apply_fixes(code, keys, shared=frozenset(), is_decl=False, used_elsewhere=frozenset()):
     """Apply the selected fixes in a safe order and re-format. Returns None if the result looks broken."""
     try:
         for key, _label, fn, _so in FIXERS:
             if key in keys:
-                code, _n = fn(code)
+                code, _n = _run(key, fn, code, shared, is_decl)
         out = format_escript(code)
         _nc, mk = scan(out)
         if mk.count("{") != mk.count("}") or mk.count("(") != mk.count(")") or mk.count("[") != mk.count("]"):

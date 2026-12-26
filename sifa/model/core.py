@@ -5,6 +5,7 @@ from ..analysis.dependencies import REF_ATTRS
 from ..analysis.fixes import plan_fixes
 from ..analysis.metrics import compute_metrics
 from ..analysis.rules import analyze_script
+from ..analysis.scope import build_scopes
 from ..escript.formatter import try_format
 from .gaps import GapsMixin
 from .graph import GraphMixin
@@ -52,7 +53,7 @@ class Model(GraphMixin, GapsMixin):
                 browser="BROWSER" in el.tag.upper(),
                 owner_type=pretty(owner.tag) if owner is not None else "",
                 owner=owner.get("NAME", "") if owner is not None else "",
-                project=project, code=text, raw=raw, formatted=ok, findings=[], base=None, fixes=[], el=el, eidx=self.el_index[id(el)],
+                project=project, parent=id(owner), code=text, raw=raw, formatted=ok, findings=[], base=None, fixes=[], el=el, eidx=self.el_index[id(el)],
                 src="attr" if (el.get("SCRIPT") or "").strip() else "text",
                 top=(top.tag, top.get("NAME", "")) if top is not None else None))
             node["script"] = len(self.scripts) - 1
@@ -77,8 +78,9 @@ class Model(GraphMixin, GapsMixin):
 
     def _analyze(self):
         self.findings = list(self._objf)
+        build_scopes(self.scripts)
         for s in self.scripts:
-            for sev, rule, func, line, tip in analyze_script(s["code"], s["browser"]):
+            for sev, rule, func, line, tip in analyze_script(s["code"], s["browser"], **s["scope"]):
                 method = s["name"] if func in ("(script)", s["name"]) else "%s > %s" % (s["name"], func)
                 f = dict(sev=sev, rule=rule, project=s["project"], owner_type=s["owner_type"],
                          owner=s["owner"], method=method, line=line, tip=tip, script=s["id"])
@@ -102,7 +104,7 @@ class Model(GraphMixin, GapsMixin):
                 b, ok = try_format(sc["raw"])
                 base = b if ok else None
             sc["base"] = base
-            sc["fixes"] = plan_fixes(base, sc["browser"]) if base else []
+            sc["fixes"] = plan_fixes(base, sc["browser"], **sc["scope"]) if base else []
             self.fix_rows += [(sc["id"], key, label, n) for key, label, n in sc["fixes"]]
         for cyc in self.cycles:
             names = [k[1] for k in cyc]

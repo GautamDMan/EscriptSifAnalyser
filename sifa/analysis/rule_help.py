@@ -91,6 +91,12 @@ RULE_HELP = {
     "Unused variable": dict(
         why="Dead variables add noise and may hide a logic mistake.",
         fix="Delete the declaration. (Auto-fix available for literal initialisers.)", before="var unused = 5;", after="// removed"),
+    "Unused declaration": dict(
+        why="No script on this object in this SIF uses the variable.",
+        fix="Confirm nothing else relies on it, then remove it by hand.", before="", after=""),
+    "Shared object not released": dict(
+        why="A variable from (declarations) keeps its object after the function ends.",
+        fix="Keep it if it is reused on purpose, otherwise set it to null when you are done.", before="", after=""),
     "Empty function": dict(
         why="The engine still invokes an empty script, costing a little time on every event.",
         fix="Delete the script from the object.", before="function BusComp_Click() { }", after="// delete the script"),

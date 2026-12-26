@@ -285,7 +285,7 @@ class AITabMixin:
         if self.ai_sid is None:
             messagebox.showinfo("Pick the target script", "Choose which script this code replaces (click 'Use current script')."); return
         s = self.model.scripts[self.ai_sid]
-        self.show_ai_diff(self.ai_sid, validate_ai_code(s["base"] or s["raw"], code, s["browser"]))
+        self.show_ai_diff(self.ai_sid, validate_ai_code(s["base"] or s["raw"], code, s["browser"], s["scope"]))
 
     def show_ai_diff(self, sid, res):
         s = self.model.scripts[sid]

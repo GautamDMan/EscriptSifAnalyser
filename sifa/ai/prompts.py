@@ -24,7 +24,7 @@ def est_tokens(text):
 
 def script_findings(s, code):
     """Findings computed on exactly `code`, so line numbers match what is shown/exported."""
-    out = [dict(sev=sev, rule=rule, line=line, func=func, tip=tip) for sev, rule, func, line, tip in analyze_script(code, s["browser"])]
+    out = [dict(sev=sev, rule=rule, line=line, func=func, tip=tip) for sev, rule, func, line, tip in analyze_script(code, s["browser"], **s["scope"])]
     for mt in compute_metrics(code):
         for sev, rule, tip in Model._metric_findings(mt):
             out.append(dict(sev=sev, rule=rule, line=mt["line"], func=mt["name"], tip=tip))
@@ -75,6 +75,9 @@ def build_context(model, sid, opts, budget=70000):
              "- Project: %s\n- Object: %s \"%s\"\n- Script: %s (%s script, %d lines)" % (
                  s["project"], s["owner_type"], s["owner"], s["name"], "browser" if s["browser"] else "server", code.count("\n") + 1),
              "```javascript\n%s\n```" % _cap(code, int(budget * 0.55))]
+    shared = sorted(s["scope"]["shared"])
+    if shared and not s["scope"]["is_decl"]:
+        parts += ["## Variables from this object's (declarations) section", ", ".join(shared)]
     fl = script_findings(s, code) if (opts.get("findings") or opts.get("metrics")) else []
     if opts.get("findings"):
         lines = code.split("\n")

@@ -99,7 +99,7 @@ class FixesMixin:
             return
         sid, key, label, n = self.fix_rows[int(sel[0])]
         s = self.model.scripts[sid]
-        fixed = self.ai_fixes[sid] if key == "ai" else apply_fixes(s["base"], {key})
+        fixed = self.ai_fixes[sid] if key == "ai" else apply_fixes(s["base"], {key}, **s["scope"])
         d = self.diff
         d.configure(state="normal"); d.delete("1.0", "end")
         if fixed is None:
@@ -132,9 +132,9 @@ class FixesMixin:
                 if "ai" in keys:
                     code = self.ai_fixes[s["id"]]
                     if keys - {"ai"}:
-                        code = apply_fixes(code, keys - {"ai"})
+                        code = apply_fixes(code, keys - {"ai"}, **s["scope"])
                 else:
-                    code = apply_fixes(s["base"], keys)
+                    code = apply_fixes(s["base"], keys, **s["scope"])
                 if code is None:
                     skipped.append("%s > %s" % (s["owner"], s["name"]))
             elif self.fix_fmt_all.get() and s["base"]:
@@ -148,7 +148,7 @@ class FixesMixin:
         for sid, code in fixed.items():
             s = self.model.scripts[sid]
             if s["id"] in self._selected_fixes():
-                before += len(analyze_script(s["base"] or s["raw"], s["browser"])); after += len(analyze_script(code, s["browser"]))
+                before += len(analyze_script(s["base"] or s["raw"], s["browser"], **s["scope"])); after += len(analyze_script(code, s["browser"], **s["scope"]))
         msg = "Saved: %s\n\n%d script(s) written." % (dest, len(fixed))
         if before:
             msg += "\nRule findings in fixed scripts: %d before, %d after." % (before, after)

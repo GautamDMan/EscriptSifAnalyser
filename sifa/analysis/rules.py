@@ -1,11 +1,12 @@
 """Static-analysis rules."""
 import re
 
+from .scope import local_names
 from ..escript.parser import find_functions, match, scan
 from ..palette import SEV_ORDER
 
 
-def analyze_script(code, browser=False):
+def analyze_script(code, browser=False, shared=frozenset(), is_decl=False, used_elsewhere=frozenset()):
     """Return list of (severity, rule, function, line, suggestion)."""
     nc, mk = scan(code)
     res = []
@@ -19,6 +20,7 @@ def analyze_script(code, browser=False):
             res.append((sev, rule, fname, line_of(s + off), tip))
 
         loc = sum(1 for l in seg.splitlines() if l.strip())
+        hidden = local_names(sm) if shared else set()
 
         if not browser:
             # 1. Objects never released
@@ -28,7 +30,13 @@ def analyze_script(code, browser=False):
                 if v in seen:
                     continue
                 seen.add(v)
-                if not re.search(r"\b%s\s*=\s*null\b" % v, seg):
+                if re.search(r"\b%s\s*=\s*null\b" % v, seg):
+                    continue
+                if v in shared and v not in hidden:
+                    add("LOW", "Shared object not released", m.start(),
+                        "'%s' is declared in (declarations), so it may be kept on purpose. Check where it should be "
+                        "set to null." % v)
+                else:
                     add("HIGH", "Object not released", m.start(),
                         "'%s' (%s) is never set to null. Release it, ideally in a finally block, "
                         "to avoid memory leaks in the Object Manager." % (v, m.group(2)))
@@ -109,8 +117,14 @@ def analyze_script(code, browser=False):
         if loc > 80:
             add("MEDIUM", "Large function", 0, "%d lines of code. Split into smaller functions or a Business Service." % loc)
         for m in re.finditer(r"\bvar\s+(\w+)", sm):
-            if len(re.findall(r"\b%s\b" % m.group(1), sm)) == 1:
-                add("LOW", "Unused variable", m.start(), "'%s' is declared but never used." % m.group(1))
+            v = m.group(1)
+            if len(re.findall(r"\b%s\b" % v, sm)) != 1 or v in used_elsewhere:
+                continue
+            if is_decl:
+                add("LOW", "Unused declaration", m.start(),
+                    "'%s' is not used by any script on this object in this SIF. Review before removing it." % v)
+            else:
+                add("LOW", "Unused variable", m.start(), "'%s' is declared but never used." % v)
         if fname != "(script)" and not sm[b - s + 1:e - s].strip():
             add("LOW", "Empty function", 0, "Empty handler: delete the script so the engine does not invoke it needlessly.")
 
