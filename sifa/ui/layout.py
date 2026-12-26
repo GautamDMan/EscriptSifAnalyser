@@ -1,6 +1,6 @@
 """Toolbar, tabs and status bar."""
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font as tkfont, ttk
 
 from ..palette import SEV_BG, SEV_BG2, SEV_FG, SEV_SOLID
 
@@ -34,7 +34,9 @@ class LayoutMixin:
         sy = ttk.Scrollbar(left, command=self.tree.yview); sx = ttk.Scrollbar(left, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
         sx.pack(side="bottom", fill="x"); sy.pack(side="right", fill="y"); self.tree.pack(fill="both", expand=True)
-        self.tree.column("#0", width=self.px(380), minwidth=self.px(2000), stretch=False)
+        self.tree.column("#0", width=self.px(380), stretch=False)
+        self.tree_need = 0                    # width of the longest name, set after loading
+        self.tree.bind("<Configure>", self.fit_tree)
         for s, col in SEV_FG.items():
             self.tree.tag_configure(s, foreground=col)
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
@@ -101,6 +103,22 @@ class LayoutMixin:
         self.stext.bind("<ButtonRelease-1>", self.on_script_click)
         self.gutter.bind("<MouseWheel>", lambda e: (self.stext.yview_scroll(-1 * (e.delta // 120), "units"), "break")[1])
         self._metrics_tab(); self._deps_tab(); self._gaps_tab(); self._search_tab(); self._fixes_tab(); self._ai_tab(); self._tree_menu()
+
+    def measure_tree(self):
+        """Find the width needed to show the longest name, including its indent."""
+        font = tkfont.nametofont("TkDefaultFont")
+
+        def widest(parent, depth):
+            return max((max(depth * 20 + 40 + font.measure(self.tree.item(i, "text")), widest(i, depth + 1))
+                        for i in self.tree.get_children(parent)), default=0)
+        self.tree_need = widest("", 0)
+        self.fit_tree()
+
+    def fit_tree(self, _event=None):
+        """Fill the panel, or go wider (and scroll sideways) when a name needs it."""
+        width = max(self.tree_need, self.tree.winfo_width() - 4)
+        if width > 1 and width != self.tree.column("#0", "width"):
+            self.tree.column("#0", width=width)
 
     def _text(self, parent, side="top", expand=True, **kw):
         kw.setdefault("wrap", "none")

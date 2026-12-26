@@ -60,6 +60,7 @@ class LoadingMixin:
         self.file_lbl.config(text=os.path.basename(path))
         self.tree.delete(*self.tree.get_children()); self.node_of.clear(); self.iid_of.clear()
         self._insert("", self.model.tree)
+        self.measure_tree()
         self.dep_cur = None; self.canvas.delete("all")
         self.dep_info.config(text="Select an object on the left to see what it uses and what uses it. "
                                   "Grey/dashed = referenced but not defined in this SIF; red = in a circular dependency.")
