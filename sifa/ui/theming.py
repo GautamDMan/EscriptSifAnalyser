@@ -77,7 +77,34 @@ class ThemeMixin:
                 "TProgressbar": {"configure": dict(troughcolor=D["trough"], bordercolor=D["border"], **flat(D["accent"]))},
                 "TSeparator": {"configure": dict(background=D["border"])},
             })
+            self._copy_geometry("clam", "sifdark")
         self.apply_theme()
+
+    # Spacing and size options. A new ttk theme does not pick these up from its parent.
+    GEOMETRY = ("padding", "width", "anchor", "relief", "expand", "tabmargins", "indicatormargin",
+                "indicatorsize", "arrowsize", "gripcount", "sliderlength", "rowheight")
+
+    def _copy_geometry(self, source, target):
+        """Give `target` the same padding, margins and sizes as `source`, leaving its colours alone."""
+        st = ttk.Style()
+        styles = (".", "TButton", "TCheckbutton", "TRadiobutton", "TEntry", "TCombobox", "TNotebook",
+                  "TNotebook.Tab", "Treeview", "Heading", "Item", "TScrollbar", "Vertical.TScrollbar",
+                  "Horizontal.TScrollbar", "TLabelframe", "TProgressbar", "TPanedwindow", "Sash")
+        previous = st.theme_use()
+        st.theme_use(source)
+        copied = {}
+        for name in styles:
+            conf = st.configure(name) or {}
+            maps = st.map(name) or {}
+            copied[name] = ({k: v for k, v in conf.items() if k in self.GEOMETRY},
+                            {k: v for k, v in maps.items() if k in self.GEOMETRY})
+        st.theme_use(target)
+        for name, (conf, maps) in copied.items():
+            if conf:
+                st.configure(name, **conf)
+            if maps:
+                st.map(name, **maps)
+        st.theme_use(previous)
 
     def toggle_theme(self):
         self.apply_theme()
