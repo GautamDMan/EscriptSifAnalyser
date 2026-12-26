@@ -24,3 +24,9 @@ Thumbs.db
 # Local application/config data
 *.sif_ai_bundle/
 *.zip
+
+# Siebel exports (may contain company or client code)
+*.sif
+
+# Local secrets
+.env
