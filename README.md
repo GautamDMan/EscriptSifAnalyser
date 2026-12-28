@@ -241,6 +241,17 @@ Important points:
 | Low | Debug trace left in code | Remove `Trace`/`TraceOn` in production |
 | Low | Repeated `TheApplication()` calls | Cache in a local variable |
 | Low | Shared object not released | A `(declarations)` object may be kept on purpose; review it |
+| High | Record loop without `NextRecord` | The loop may never end |
+| High | No record check after query | Fields are used without testing for a record |
+| High | Recursive write event | `this.WriteRecord` inside a write event |
+| Medium | Undeclared variable | Assigned without any `var` statement |
+| Medium | Missing `WriteRecord` | Changes are not saved in the same function |
+| Medium | PreInvoke return value | A path may not return `ContinueOperation` or `CancelOperation` |
+| Medium | Query on UI business component | Can move the user's current record |
+| Medium | `AllView` visibility | Can bypass data access restrictions |
+| Low | Field not activated | `GetFieldValue` without `ActivateField` |
+| Low | Untyped Siebel object | Untyped variables miss ST engine benefits |
+| Low | Release order | Parent object released before its child |
 
 ### Server and browser scripts
 
@@ -255,6 +266,9 @@ Important points:
 | Low | Unused declaration |
 | Low | Empty function |
 | Low | Commented-out code |
+| High | Return inside `finally` |
+| Medium | Variable used before declaration |
+| Medium | Hard-coded environment value |
 
 ### Browser scripts only
 
@@ -300,5 +314,7 @@ On Windows the app declares itself DPI-aware at start-up and scales its window, 
 - Dependencies reflect what is in the SIF. Objects that exist elsewhere in the repository appear as external (dashed).
 
 ## Adding or tuning rules
+
+Additional heuristic checks are in `sifa/analysis/rules_extra.py`; each yields `(severity, rule_name, offset, suggestion)`. Treat their findings as items to review.
 
 Script rules live in `analyze_script()` in `sifa/analysis/rules.py`, and their guidance text in `sifa/analysis/rule_help.py`. Each rule calls `add(severity, rule_name, offset, suggestion)` inside the per-function loop. To add a rule, add a regex check in the relevant block (server-only, generic, or browser-only) and call `add(...)`. Severity must be `"HIGH"`, `"MEDIUM"` or `"LOW"`.
