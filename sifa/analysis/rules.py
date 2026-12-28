@@ -1,6 +1,7 @@
 """Static-analysis rules."""
 import re
 
+from .rules_extra import extra_checks
 from .scope import local_names, var_names
 from ..escript.parser import find_functions, match, scan
 from ..palette import SEV_ORDER
@@ -35,11 +36,19 @@ def analyze_script(code, browser=False, shared=frozenset(), is_decl=False, used_
     line_of = lambda off: nc.count("\n", 0, off) + 1
     funcs = find_functions(mk) or [("(script)", 0, 0, len(mk) - 1)]
 
+    outside = mk
+    for _n, s, _b, e in reversed(find_functions(mk)):
+        outside = outside[:s] + outside[e + 1:]
+    top_names = set(var_names(outside))
+
     for fname, s, b, e in funcs:
         seg, sm = nc[s:e + 1], mk[s:e + 1]
 
         def add(sev, rule, off, tip, fname=fname, s=s):
             res.append((sev, rule, fname, line_of(s + off), tip))
+
+        for hit in extra_checks(fname, seg, sm, browser, set(shared) | top_names):
+            add(*hit)
 
         loc = sum(1 for l in seg.splitlines() if l.strip())
         hidden = local_names(sm) if shared else set()

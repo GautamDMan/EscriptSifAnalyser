@@ -172,3 +172,7 @@ RULE_HELP["Variable used before declaration"] = dict(
     why="The variable has no value yet at that point, which can cause runtime errors or wrong results.",
     fix="Move the var statement above the first use.",
     before="total = total + 1;\nvar total = 0;", after="var total = 0;\ntotal = total + 1;")
+
+for _name in ['Return inside finally', 'Hard-coded environment value', 'Undeclared variable', 'Record loop without NextRecord', 'No record check after query', 'Field not activated', 'Missing WriteRecord', 'Recursive write event', 'PreInvoke return value', 'Query on UI business component', 'AllView visibility', 'Untyped Siebel object', 'Release order']:
+    RULE_HELP[_name] = dict(why="Heuristic check: review the flagged line in context.",
+                            fix="Follow the suggestion on the finding.", before="", after="")
