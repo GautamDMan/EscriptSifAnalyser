@@ -1,9 +1,31 @@
 """Static-analysis rules."""
 import re
 
-from .scope import local_names
+from .scope import local_names, var_names
 from ..escript.parser import find_functions, match, scan
 from ..palette import SEV_ORDER
+
+
+def used_before_declaration(masked):
+    """Return [(name, offset of first early use)] for one function or declarations block."""
+    declared = {}
+    for m in re.finditer(r"\bvar\b[^;\n]*", masked):
+        for name in var_names(m.group(0)):
+            declared.setdefault(name, m.start())
+    params = re.match(r"\s*function\s+\w+\s*\(([^)]*)\)", masked)
+    skip = {p.split(":")[0].strip() for p in params.group(1).split(",")} if params else set()
+    out = []
+    for name, pos in declared.items():
+        if name in skip:
+            continue
+        for u in re.finditer(r"(?<![\w$])%s(?![\w$])" % re.escape(name), masked[:pos]):
+            before = masked[:u.start()].rstrip()
+            member = before.endswith(".")
+            key = before.endswith(("{", ",")) and masked[u.end():].lstrip().startswith(":")
+            if not member and not key:
+                out.append((name, u.start()))
+                break
+    return out
 
 
 def analyze_script(code, browser=False, shared=frozenset(), is_decl=False, used_elsewhere=frozenset()):
@@ -127,6 +149,17 @@ def analyze_script(code, browser=False, shared=frozenset(), is_decl=False, used_
                 add("LOW", "Unused variable", m.start(), "'%s' is declared but never used." % v)
         if fname != "(script)" and not sm[b - s + 1:e - s].strip():
             add("LOW", "Empty function", 0, "Empty handler: delete the script so the engine does not invoke it needlessly.")
+
+    # Used before declaration: inside each function, and in code outside functions
+    top, blocks = mk, []
+    for _n, s, _b, e in reversed(find_functions(mk)):
+        blocks.append((_n, s, mk[s:e + 1]))
+        top = top[:s] + re.sub(r"[^\n]", " ", top[s:e + 1]) + top[e + 1:]
+    blocks.append(("(script)", 0, top))
+    for fname, start, block in blocks:
+        for name, off in used_before_declaration(block):
+            res.append(("MEDIUM", "Variable used before declaration", fname, line_of(start + off),
+                        "'%s' is used before its var statement. Declare it before first use." % name))
 
     # Script-level rules
     lines = code.splitlines()

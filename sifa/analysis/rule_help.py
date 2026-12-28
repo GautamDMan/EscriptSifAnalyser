@@ -167,3 +167,8 @@ RULE_HELP["Field not found on business component"] = dict(
         "exists in the target repository, the BC export in this SIF is out of date: re-export it.",
     before='bc.GetFieldValue("Region Code");   // BC has "Region" only',
     after='bc.GetFieldValue("Region");')
+
+RULE_HELP["Variable used before declaration"] = dict(
+    why="The variable has no value yet at that point, which can cause runtime errors or wrong results.",
+    fix="Move the var statement above the first use.",
+    before="total = total + 1;\nvar total = 0;", after="var total = 0;\ntotal = total + 1;")
