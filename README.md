@@ -18,6 +18,10 @@ A desktop tool that opens a Siebel Archive (`.sif`) file, shows the object skele
 | `tests/` | Unit tests |
 | `build_exe.bat` | Builds a standalone Windows executable with PyInstaller |
 
+## Workflow checks
+
+Workflow processes in the SIF are checked for Auto Persist, missing error handling, data or service steps inside loops, unreachable steps, back-to-back updates, possibly unused process properties and very large processes. These are design-time hints only; use SARM or component logs to confirm what is actually slow.
+
 ## Requirements
 
 - Python 3.9+ (the python.org installer includes Tkinter)

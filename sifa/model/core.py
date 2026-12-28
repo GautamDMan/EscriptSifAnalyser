@@ -6,6 +6,7 @@ from ..analysis.fixes import plan_fixes
 from ..analysis.metrics import compute_metrics
 from ..analysis.rules import analyze_script
 from ..analysis.scope import build_scopes
+from ..analysis.workflow import analyze_workflow
 from ..escript.formatter import try_format
 from .gaps import GapsMixin
 from .graph import GraphMixin
@@ -67,6 +68,11 @@ class Model(GraphMixin, GapsMixin):
                      tip="%d scripts on one object. Replace simple ones with declarative config "
                          "(calculated fields, user properties, run-time events, workflows)." % n_scripts)
             node["objf"].append(f); self._objf.append(f)
+        if el.tag == "WORKFLOW_PROCESS":
+            for sev, rule, step, tip in analyze_workflow(el):
+                f = dict(sev=sev, rule=rule, project=project or el.get("PROJECT_NAME", ""),
+                         owner_type=pretty(el.tag), owner=name, method=step, line=0, script=None, tip=tip)
+                node["objf"].append(f); self._objf.append(f)
         for tag, items in groups.items():
             kids = [self._node(c, el, project, top) for c in items]
             if len(kids) > 1:
