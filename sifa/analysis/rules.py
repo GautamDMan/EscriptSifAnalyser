@@ -2,7 +2,7 @@
 import re
 
 from .rules_extra import extra_checks
-from .scope import local_names, var_names
+from .scope import local_names, var_names, var_statements
 from ..escript.parser import find_functions, match, scan
 from ..palette import SEV_ORDER
 
@@ -10,9 +10,9 @@ from ..palette import SEV_ORDER
 def used_before_declaration(masked):
     """Return [(name, offset of first early use)] for one function or declarations block."""
     declared = {}
-    for m in re.finditer(r"\bvar\b[^;\n]*", masked):
-        for name in var_names(m.group(0)):
-            declared.setdefault(name, m.start())
+    for pos, body in var_statements(masked):
+        for name in var_names("var" + body):
+            declared.setdefault(name, pos)
     params = re.match(r"\s*function\s+\w+\s*\(([^)]*)\)", masked)
     skip = {p.split(":")[0].strip() for p in params.group(1).split(",")} if params else set()
     out = []

@@ -8,11 +8,34 @@ def is_declarations(name):
     return name.strip().lower() == "(declarations)"
 
 
+def var_statements(masked):
+    """Yield (offset, body) per `var` statement, following lists that span lines."""
+    for m in re.finditer(r"\bvar\b", masked):
+        i, depth, last = m.end(), 0, ""
+        while i < len(masked):
+            c = masked[i]
+            if c in "([{":
+                depth += 1
+            elif c in ")]}":
+                depth -= 1
+                if depth < 0:
+                    break
+            elif c == ";" and not depth:
+                break
+            elif c == "\n" and not depth and last and last not in ",=+-*/&|?:.":
+                if not re.compile(r"\s*[,=+*/&|?.]").match(masked, i):
+                    break
+            if not c.isspace():
+                last = c
+            i += 1
+        yield m.start(), masked[m.end():i]
+
+
 def var_names(masked):
     """Names introduced by `var` statements, including `var a, b : BusComp;`."""
     names = []
-    for m in re.finditer(r"\bvar\b([^;\n]*)", masked):
-        stmt, old = m.group(1), None
+    for _pos, stmt in var_statements(masked):
+        old = None
         while stmt != old:                    # drop (...), [...] and {...} so their commas are ignored
             old, stmt = stmt, re.sub(r"\([^()]*\)|\[[^\[\]]*\]|\{[^{}]*\}", "", stmt)
         for part in stmt.split(","):
