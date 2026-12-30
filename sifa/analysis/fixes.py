@@ -4,7 +4,7 @@ import re
 
 from .scope import local_names
 from ..escript.formatter import format_escript
-from ..escript.parser import find_functions, scan
+from ..escript.parser import find_functions, match, scan
 
 
 # Auto-fix engine (safe, mechanical fixes only) and rule guidance
@@ -149,7 +149,7 @@ def _fx_release(code, shared=frozenset()):
         seg, sm = nc[s:e + 1], mk[s:e + 1]
         names = []
         keep = shared - local_names(sm)
-        for m in re.finditer(r"\b(\w+)\s*=\s*[^;=]*?\.\s*(?:GetBusObject|GetBusComp|GetService|NewPropertySet)\s*\(", seg):
+        for m in re.finditer(r"\b(\w+)\s*(?::\s*\w+\s*)?=\s*[^;=]*?\.\s*(?:GetBusObject|GetBusComp|GetService|NewPropertySet)\s*\(", seg):
             v = m.group(1)
             if v not in keep and v not in names and not re.search(r"\b%s\s*=\s*null\b" % v, seg):
                 names.append(v)
@@ -158,8 +158,15 @@ def _fx_release(code, shared=frozenset()):
         rel = "\n".join("%s = null;" % v for v in reversed(names))        # release in reverse order of creation
         fin = re.search(r"\bfinally\s*\{", sm)
         if fin:
-            pos = s + fin.end()
-            code = code[:pos] + "\n" + rel + code[pos:]
+            opening = fin.end() - 1
+            closing = match(sm, opening, "{", "}")
+            before = sm[b - s:fin.start()]
+            # only the function's single, outermost finally, and only if nothing jumps out of it
+            if (len(re.findall(r"\bfinally\s*\{", sm)) != 1 or before.count("{") - before.count("}") != 1
+                    or re.search(r"\b(?:return|throw|break|continue)\b", sm[opening:closing])):
+                continue
+            pos = s + closing
+            code = code[:pos] + "\n" + rel + "\n" + code[pos:]
         elif not re.search(r"\btry\b", sm):
             code = code[:e] + "\n} finally {\n" + rel + "\n}\n" + code[e:]
             code = code[:b + 1] + "\ntry {\n" + code[b + 1:]

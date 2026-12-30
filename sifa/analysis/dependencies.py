@@ -22,7 +22,7 @@ _Q = r"""\(\s*["']([^"'\n]+)["'](?!\s*\+)"""   # (?!\s*\+): "Name " + x is a dyn
 _RX_SVC = re.compile(r"\.\s*GetService\s*" + _Q)
 
 
-_RX_SVC_VAR = re.compile(r"\b(\w+)\s*=\s*[^;=]*?\.\s*GetService\s*" + _Q)
+_RX_SVC_VAR = re.compile(r"\b(\w+)\s*(?::\s*\w+\s*)?=\s*[^;=]*?\.\s*GetService\s*" + _Q)
 
 
 _RX_INVOKE = re.compile(r"\b(\w+)\s*\.\s*InvokeMethod\s*" + _Q)
@@ -52,7 +52,7 @@ _RX_IO = re.compile(r"""["']IntObjectName["']\s*,\s*["']([^"'\n]+)["']""")
 _RX_LOV = re.compile(r"""(?:InvokeMethod\s*\(\s*["'](?:LookupValue|LookupName)["']\s*,|\b(?:LookupValue|LookupName)\s*\()\s*["']([^"'\n]+)["']""")
 
 
-_RX_BC_VAR = re.compile(r"\b(\w+)\s*=\s*[^;=]*?\.\s*GetBusComp\s*" + _Q)
+_RX_BC_VAR = re.compile(r"\b(\w+)\s*(?::\s*\w+\s*)?=\s*[^;=]*?\.\s*GetBusComp\s*" + _Q)
 
 
 _FIELD_OPS = {"GetFieldValue": "read", "GetFormattedFieldValue": "read", "SetFieldValue": "write", "SetFormattedFieldValue": "write",
