@@ -23,6 +23,11 @@ RULE_HELP = {
         fix="Call ClearToQuery() before setting search specs, then set specs, then ExecuteQuery.",
         before='bc.SetSearchSpec("Name", "Acme");\nbc.ExecuteQuery(ForwardOnly);',
         after='bc.ClearToQuery();\nbc.SetSearchSpec("Name", "Acme");\nbc.ExecuteQuery(ForwardOnly);'),
+    "ClearToQuery after search spec": dict(
+        why="ClearToQuery removes the search and sort specs already set, so the query runs without them.",
+        fix="Call ClearToQuery() first, then set specs, then ExecuteQuery.",
+        before='bc.SetSearchSpec("Name", "Acme");\nbc.ClearToQuery();\nbc.ExecuteQuery(ForwardOnly);',
+        after='bc.ClearToQuery();\nbc.SetSearchSpec("Name", "Acme");\nbc.ExecuteQuery(ForwardOnly);'),
     "ForwardBackward cursor not needed": dict(
         why="A ForwardBackward cursor keeps extra state so you can move backward, costing memory and time on large result sets.",
         fix="Use ForwardOnly unless the code calls PreviousRecord() or LastRecord().",

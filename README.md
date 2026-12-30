@@ -231,6 +231,7 @@ Important points:
 | High | Leading wildcard in search | `*abc` or `%abc` prevents index use and forces a full scan |
 | High | Hard-coded credential | Passwords embedded in scripts |
 | High | OS command execution | `Clib.system`, `Clib.exec*`, `Clib.popen` |
+| High | `ClearToQuery` after a search spec | The criteria are wiped before the query runs |
 | Medium | Missing `ClearToQuery` | Stale search criteria can leak into the next query |
 | Medium | `ActivateField` after `ExecuteQuery` | Has no effect once the query has run |
 | Medium | Hard-coded Row ID | Row IDs differ across environments |

@@ -56,7 +56,7 @@ def analyze_script(code, browser=False, shared=frozenset(), is_decl=False, used_
         if not browser:
             # 1. Objects never released
             seen = set()
-            for m in re.finditer(r"\b(\w+)\s*=\s*[^;=]*?\.\s*(GetBusObject|GetBusComp|GetService|NewPropertySet)\s*\(", seg):
+            for m in re.finditer(r"\b(\w+)\s*(?::\s*\w+\s*)?=\s*[^;=]*?\.\s*(GetBusObject|GetBusComp|GetService|NewPropertySet)\s*\(", seg):
                 v = m.group(1)
                 if v in seen:
                     continue
@@ -73,6 +73,7 @@ def analyze_script(code, browser=False, shared=frozenset(), is_decl=False, used_
                         "to avoid memory leaks in the Object Manager." % (v, m.group(2)))
 
             # 2. Heavy calls inside loops
+            bodies = []
             for m in re.finditer(r"\b(while|for)\s*\(", sm):
                 p = match(sm, m.end() - 1, "(", ")")
                 k = p + 1
@@ -83,6 +84,10 @@ def analyze_script(code, browser=False, shared=frozenset(), is_decl=False, used_
                 else:
                     end = sm.find(";", k)
                     end = len(sm) - 1 if end < 0 else end
+                bodies.append((k, end))
+            for m in re.finditer(r"\bdo\s*\{", sm):
+                bodies.append((m.end() - 1, match(sm, m.end() - 1, "{", "}")))
+            for k, end in bodies:
                 for hm in re.finditer(r"\.\s*(ExecuteQuery|GetBusObject|GetBusComp|GetService)\s*\(", seg[k:end + 1]):
                     sev = "MEDIUM" if hm.group(1) == "GetBusComp" else "HIGH"
                     add(sev, "Heavy call inside loop", k + hm.start(),
@@ -90,6 +95,16 @@ def analyze_script(code, browser=False, shared=frozenset(), is_decl=False, used_
                         "(e.g. one query with SetSearchExpr using OR) to cut round trips." % hm.group(1))
 
             # 3. Query hygiene
+            pending = {}                       # BC variable -> search spec set since its last clear/query
+            for m in re.finditer(r"\b(\w+)\s*\.\s*(SetSearchSpec|SetSearchExpr|SetSortSpec|ClearToQuery|ExecuteQuery2?)\s*\(", sm):
+                v, op = m.group(1), m.group(2)
+                if op.startswith("Set"):
+                    pending[v] = True
+                    continue
+                if op == "ClearToQuery" and pending.get(v):
+                    add("HIGH", "ClearToQuery after search spec", m.start(),
+                        "%s.ClearToQuery() wipes the criteria set above it. Call it before setting them." % v)
+                pending[v] = False
             first_q, cleared = {}, set()
             for m in re.finditer(r"\b(\w+)\s*\.\s*ExecuteQuery\s*\(([^)]*)\)", seg):
                 v, arg = m.group(1), m.group(2)
@@ -107,8 +122,14 @@ def analyze_script(code, browser=False, shared=frozenset(), is_decl=False, used_
                         add("MEDIUM", "ActivateField after ExecuteQuery", a.start(),
                             "ActivateField must be called BEFORE ExecuteQuery or it has no effect on the cursor.")
 
-            for m in re.finditer(r"SetSearch(?:Spec|Expr)\s*\(\s*(?:[^,()]+,\s*)?[\"'][^\"']*?(?:LIKE\s*)?\\?[\"']?\s*[*%]", seg):
-                if re.search(r"[\"']\s*[*%]|LIKE\s*\\?['\"]\s*[*%]", m.group(0)):
+            for m in re.finditer(r"SetSearch(Spec|Expr)\s*\(", sm):
+                args = seg[m.end():match(sm, m.end() - 1, "(", ")")]
+                lead = re.search(r"""(?i)(?:\bLIKE|=)\s*\\?["']\s*[*%]""", args)
+                if m.group(1) == "Spec":
+                    lead = lead or re.search(r""",\s*["']\s*[*%]""", args)
+                else:
+                    lead = lead or re.match(r"""\s*["']\s*[*%]""", args)
+                if lead:
                     add("HIGH", "Leading wildcard in search", m.start(),
                         "A leading * / % defeats index use and forces a full table scan.")
             for m in re.finditer(r"SetSearch(?:Spec|Expr)\s*\([^;]*?\+", seg):

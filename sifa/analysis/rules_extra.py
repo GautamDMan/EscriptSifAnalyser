@@ -37,7 +37,10 @@ def extra_checks(fname, seg, mk, browser, known):
         k = mk.find("{", p)
         if (flag or re.search(r"(First|Next)Record", cond)) and k >= 0:
             body = mk[k:match(mk, k, "{", "}") + 1]
-            if not re.search(r"NextRecord|\bbreak\b|\breturn\b|\bthrow\b", body):
+            src = re.search(r"\b(\w+)\.(?:First|Next)Record", cond) or (
+                flag and re.search(r"\b%s\s*=\s*(\w+)\.(?:First|Next)Record" % cond, seg))
+            step = r"(?<![\w$.])%s\.NextRecord" % src.group(1) if src else "NextRecord"
+            if not re.search(step + r"|\bbreak\b|\breturn\b|\bthrow\b", body):
                 yield "HIGH", "Record loop without NextRecord", m.start(), "The loop may never end."
 
     for m in re.finditer(r"\b(\w+)\.ExecuteQuery2?\s*\(", seg):
